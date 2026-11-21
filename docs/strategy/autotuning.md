@@ -1,0 +1,92 @@
+# Autotuning strategy (from day one)
+
+Back: [PLAN.md](../PLAN.md) · [VISION.md](../../VISION.md)
+
+## Principle
+
+**Manual YAML is bootstrap only.** Any kernel that matters for tokens/s must be:
+
+1. **Searchable** — finite parameter grid per kernel.
+2. **Measurable** — reproducible timer (timestamps or `VK_KHR_performance_query`).
+3. **Persistent** — profile DB keyed by device + kernel + shape bucket.
+4. **Selectable at runtime** — loader picks config before pipeline bind.
+
+CUDA stacks hide this in libraries; a solo Vulkan runtime must **own** it early or every new GPU is a month of hand tuning.
+
+## Timeline (locked to milestones)
+
+| When | What |
+|------|------|
+| **M4** (first GEMM) | Hardcoded constants OK for 48 hours only |
+| **M4a** (same sprint as M4) | `tune` CLI sweeps GEMM grid, writes DB |
+| **M4b** | Runtime loads DB; fallback to YAML default if missing |
+| **M6a** | Each new op registers its grid in one schema |
+| **M13** | Wedge benchmark uses **autotuned** profiles, not hand-picked |
+| **AMD day 1** | `tune --device w7900` overnight; ship DB fragment in repo or download |
+
+## Profile DB (v1 schema)
+
+v1: one **JSON** file per device, `profiles/autotune/<device>.json` (diffable, committable, no native SQLite dependency). Move to SQLite only if row counts make JSON painful.
+
+```text
+device_fingerprint   # vendorID:deviceID:driver_version hash
+kernel_id            # e.g. gemv_q4k_f32acc
+variant              # SPIR-V variant: scalar | coopmat | intdot
+subgroup_size        # required size used (32)
+dtype_layout           # quant + accumulation type
+shape_bucket         # e.g. M<=1024, N<=4096, K<=4096
+params_blob          # serialized tile/workgroup/unroll
+median_ns            # from last tune
+spv_hash             # sha256 of the embedded SPIR-V variant (computed in build.rs)
+created_at
+```
+
+**Invalidation:** Bump `spv_hash` or driver fingerprint → mark stale; re-tune on next run or explicit `tune` command.
+
+## Search space (solo-bounded)
+
+Start small; expand only when RESULTS says math-bound:
+
+| Kernel | Parameters (example) |
+|--------|----------------------|
+| GEMM | `TILE_M`, `TILE_N`, `TILE_K`, `wg_x`, `wg_y`, `K_UNROLL` |
+| GEMV (decode) | rows per workgroup, `wg_x`, K-split, vector width |
+| Softmax | rows per workgroup, subgroup tile |
+| Attention block | `BLOCK_Q`, `BLOCK_KV`, LDS budget |
+
+Cap combinations (e.g. max 200 configs per kernel per device). Random sample if grid exceeds cap.
+
+## Measurement protocol
+
+1. Allocate buffers once per session.
+2. Warm-up: 10 dispatches (discard).
+3. Time with GPU timestamp queries (`vkCmdWriteTimestamp2` × `timestampPeriod`), not wall clock.
+4. Record: 100 dispatches, take **median**.
+5. Keep each dispatch well under the Windows ~2 s TDR limit; skip configs that time out.
+6. Pin GPU clocks only if you document it in RESULTS (optional, for compare).
+
+## CI / regression (local script is enough at first)
+
+```text
+scripts/check_perf.ps1:
+  cargo run -p vulkan-llm-tune -- --verify-only --kernel gemm --device 4090
+  fail if median_ns > golden * 1.05
+```
+
+Run before tag releases.
+
+## Relationship to tuning_profiles.yaml
+
+[configs/tuning_profiles.yaml](../../configs/tuning_profiles.yaml) provides:
+
+- **VRAM budgets** for paging (not autotune).
+- **Default/fallback** kernel params when DB has no row.
+- Human-readable seeds for first `tune` sweep centers.
+
+Autotune **overwrites** DB entries; YAML does not drift as source of truth for perf.
+
+## What autotuning is not (v1)
+
+- Not AutoTVM / Halide magic.
+- Not tuning across full 70B end-to-end (tune **kernels**, not whole graphs).
+- Not required for host-side paging logic (M10–M12)—but M13 wedge must use tuned GPU path.

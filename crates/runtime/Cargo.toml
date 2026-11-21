@@ -1,0 +1,19 @@
+[package]
+name = "vulkan-llm-runtime"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "vulkan-llm-smoke"
+path = "src/bin/smoke.rs"
+
+[dependencies]
+anyhow.workspace = true
+ash.workspace = true
+bytemuck.workspace = true
+env_logger.workspace = true
+log.workspace = true
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+
+[build-dependencies]
+naga = { version = "23", features = ["wgsl-in", "spv-out"] }

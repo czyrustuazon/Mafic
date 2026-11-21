@@ -1,0 +1,242 @@
+# Solo execution plan
+
+Back: [VISION.md](../VISION.md) · [.task.md](../.task.md)
+
+Assumptions: **one developer**, **Rust + Vulkan**, **standalone runtime**, **autotuning is infrastructure** (not a late add-on), **4090 now → Radeon Pro later**.
+
+Time units are **calendar months** at sustained solo pace; adjust if part-time.
+
+```mermaid
+flowchart TB
+  subgraph phase0 ["Phase 0 — Months 0–1"]
+    A[Runtime skeleton]
+    B[Device dossier + subgroup-32 + timestamps]
+    W[Wedge feasibility numbers]
+  end
+  subgraph phase1 ["Phase 1 — Months 1–4"]
+    C[GEMM/GEMV + autotune loop]
+    D[Profile DB v1]
+  end
+  subgraph phase2 ["Phase 2 — Months 3–8"]
+    E[Kernel MVP set]
+    F[GGUF load + tokenizer + 8B decode]
+  end
+  subgraph phase3 ["Phase 3 — Months 6–10"]
+    G[Residency + paging + overlap]
+    H[Wedge benchmarks]
+  end
+  subgraph phase4 ["Phase 4 — Months 9–12"]
+    I[serve API]
+    J[Public reproducible benches]
+  end
+  subgraph phase5 ["Phase 5 — When AMD arrives"]
+    K[AMD CI + retune]
+  end
+  A --> B --> C --> D
+  B --> W --> G
+  C --> E --> F
+  D --> E
+  F --> G --> H
+  H --> I --> J
+  D --> K
+```
+
+Phase 2 and 3 **overlap** once F has a minimal decode loop (paging tests need real layer boundaries).
+
+---
+
+## Plan review — 2026-11-20
+
+Reviewed against the repo at M1. The overall shape (harness → autotune → decode → wedge) holds. Changes made:
+
+| # | Problem found | Change |
+|---|---------------|--------|
+| 1 | **Shader toolchain can't reach the plan.** M1 compiles WGSL with naga. naga resolves WGSL `override`s *before* emitting SPIR-V (no `OpSpecConstant`), and has no cooperative-matrix or integer-dot-product support. That breaks the "change tiles without recompiling SPIR-V" exit gate and caps prefill perf. | **Decision at M3: GLSL → SPIR-V via `glslc`** (same as ggml-vulkan). Specialization constants (`layout(constant_id=…)`) drive tiles and shared-memory array sizes. Keep naga/WGSL only for the M1 smoke. See [Shader toolchain](#shader-toolchain-decided-at-m3). |
+| 2 | **Subgroup-32 on AMD isn't automatic.** AMD drivers usually report `subgroupSize = 64` and choose wave32 or wave64 per pipeline. The smoke only prints the device default, and the logical device enables no features. | M2 logs `minSubgroupSize`/`maxSubgroupSize`/`requiredSubgroupSizeStages`. M3 enables Vulkan 1.3 `subgroupSizeControl` + `computeFullSubgroups` and creates subgroup kernels with **`requiredSubgroupSize = 32`**. |
+| 3 | **Autotune needs GPU timers before M4a**, but timestamps were deferred to M5. | `vkCmdWriteTimestamp2` + `timestampPeriod` moved into **M3** (harness feature). |
+| 4 | **The M13 wedge baseline was wrong, and the headline is at risk.** The real competitor under a VRAM cap is llama.cpp with **partial offload** (`-ngl N`, `-ot` for MoE experts), not "no paging". At batch 1, PCIe 4.0 (~25 GB/s practical) is slower than desktop DDR5 running CPU layers (~60–80 GB/s). For example, 70B Q4_K_M (~42 GB) under a 16 GB cap streams ~28 GB per token, which caps out under 1 tok/s, so a CPU-offload baseline likely wins. Streaming only pays off when each weight transfer is shared by many tokens (prefill, batched or multi-tenant decode). | New **M2b wedge feasibility** step in Phase 0: measure pinned H2D bandwidth and llama.cpp partial-offload numbers, then **lock the M13 scenario** with napkin math before Phase 3. M13 now names the baseline. |
+| 5 | **The decode path was under-specified.** Batch-1 decode is dominated by **quantized GEMV** (memory-bound), not tiled GEMM. Q4_K_M files also contain **Q6_K** tensors. There was no tokenizer, attention/KV cache, SwiGLU, or embedding lookup. | M4 covers GEMM *and* GEMV. M6 lists the full Llama op set. M8 requires Q4_K **and** Q6_K plus a GGUF-vocab BPE tokenizer. M9 compares **logits** as well as tokens. |
+| 6 | **The critical path skipped M7 and M12.** You can't decode without the graph executor (M7), and copy/compute overlap (M12) is what makes paging competitive. | Critical path updated below (and in `.task.md`). |
+| 7 | **Windows WDDM can silently demote VRAM to system memory**, which breaks "no silent OOM" and skews benchmarks. | M10 uses `VK_EXT_memory_budget`; wedge benches log heap budget/usage (and are re-run on Linux before publishing). |
+| 8 | **Repo hygiene contradictions:** `.gitignore` ignored device dossiers and `shaders/spv/` that the plan says to commit/archive. The tune command differed between docs. `rust-version = 1.75` but the code uses C-string literals (1.77+). The project is not a git repo yet. | Fixed `.gitignore` and `rust-version`. SPIR-V stays a build artifact, linked to the DB via `spv_hash`. One tune command: `cargo run -p vulkan-llm-tune --`. Run `git init` before M2. |
+
+---
+
+## Phase 0 — Foundation (month 0–1)
+
+**Theme:** Prove the runtime shell and Wave32 assumptions; get wedge numbers early.
+
+| ID | Milestone | Done when |
+|----|-----------|-----------|
+| M0 | Toolchain | Rust ≥ 1.77 builds; **git repo initialized**; Vulkan SDK installed (for `glslc` + validation layers); 4090 validated |
+| M1 | Compute harness | `vkCmdDispatch` smoke test; fence ✓ (done) |
+| M1a | Debug hygiene | `VK_LAYER_KHRONOS_validation` + debug-utils messenger enabled in debug builds (env toggle); smoke is validation-clean |
+| M2 | Device dossier | Dump limits, queue families (incl. **dedicated transfer** family), memory heaps/types (incl. device-local+host-visible / ReBAR), `timestampPeriod`, subgroup props (`subgroupSize`, `min/maxSubgroupSize`, `requiredSubgroupSizeStages`, supported ops), feature support for `shaderFloat16`, `storageBuffer16BitAccess`, `shaderInt8`/8-bit storage, `VK_KHR_cooperative_matrix`, `VK_KHR_shader_integer_dot_product`, `VK_EXT_memory_budget` → `profiles/device/<name>.json` |
+| M2b | **Wedge feasibility** | Measure pinned H2D/D2H bandwidth (one 256 MB copy loop on transfer queue). Run llama.cpp (Vulkan) on 4090 with a model larger than the cap using `-ngl` partial offload (and `-ot` for an MoE) at batch 1, batch 8–32, and prefill. Write the napkin model in RESULTS and **pick the M13 scenario** |
+| M3 | Subgroup-32 kernel + timers | GLSL toolchain in place; `subgroupAdd` reduction matches CPU; pipeline created with `requiredSubgroupSize = 32` (subgroup-size-control enabled); GPU timestamps around dispatch reported in ns |
+
+**Exit gate:** M1–M3 green and M2b written up before any GEMM work.
+
+Refs: [workstreams/subgroup-wave32.md](workstreams/subgroup-wave32.md), [profiling.md](profiling.md)
+
+### Shader toolchain (decided at M3)
+
+- **Source:** GLSL `#version 460` + `GL_KHR_shader_subgroup_*`, `GL_EXT_shader_explicit_arithmetic_types`, later `GL_KHR_cooperative_matrix`.
+- **Compile:** `build.rs` invokes `glslc` from `VULKAN_SDK` (fail with a clear message if missing); output embedded with `include_bytes!` plus a sha256 used as `spv_hash`. (Fallback if build friction hurts: `shaderc` crate, at the cost of a CMake build.)
+- **Tunables:** specialization constants (tile sizes, workgroup size via `local_size_x_id`, shared-array lengths). Changing them means **new pipeline, same SPIR-V**.
+- **Variants:** when a capability changes the code (coopmat vs scalar, int-dot vs fp), compile separate SPIR-V **variants**; autotune picks a `(variant, params)` pair. "Same SPIR-V across vendors" means the same *set* of variants, not one blob.
+
+---
+
+## Phase 1 — GEMM + autotuning (months 1–4)
+
+**Theme:** First hot kernels + **measure → search → persist → load** pipeline. YAML in [configs/tuning_profiles.yaml](../configs/tuning_profiles.yaml) is **seed data** only; the DB wins at runtime.
+
+| ID | Milestone | Done when |
+|----|-----------|-----------|
+| M4 | Parametric GEMM + GEMV | FP16/FP32 tiled GEMM **and** a matrix-vector kernel (decode shape, M=1); correct vs CPU; tiles/workgroup via spec constants |
+| M4a | **Autotune harness v1** | `cargo run -p vulkan-llm-tune -- --kernel gemm --grid small` sweeps ≤200 configs, writes `profiles/autotune/<device>.json` |
+| M4b | Profile loader | Runtime picks best cached `(variant, params)` for `(device_fingerprint, kernel, dtype, shape bucket)`; falls back to YAML seed |
+| M5 | Roofline baseline | Top GEMM *and* GEMV config in [profiling/RESULTS.md](../profiling/RESULTS.md) as % of peak BW / FLOPs; bottleneck tagged |
+
+**Autotune v1 scope (solo-minimal):**
+
+- Grid search over bounded tile/workgroup set (not ML).
+- Fixed repetition + warm-up; GPU timestamps; store median ns.
+- Keep single dispatches short (<100 ms) — Windows TDR resets the device at ~2 s.
+- CI (local script): regression >5% vs stored golden fails.
+
+Detail: [strategy/autotuning.md](strategy/autotuning.md)
+
+**Exit gate:** Changing tiles does not require recompiling SPIR-V; autotune reproduces best-known perf on 4090 after cold start; GEMV reaches ≥70% of measured DRAM bandwidth.
+
+---
+
+## Phase 2 — Inference kernel MVP (months 3–8)
+
+**Theme:** Enough graph to run a **small GGUF** (Llama-3.x 8B, Q4_K_M) correctly.
+
+| ID | Milestone | Done when |
+|----|-----------|-----------|
+| M6 | Op set v1 | Embedding lookup (get_rows), RMS norm, RoPE, attention (naive, GQA-aware; KV cache write + read), softmax (subgroup-32), SwiGLU/SiLU-mul, residual add, **fused dequant GEMV** (Q4_K, Q6_K) for decode, dequant + GEMM for prefill |
+| M6a | Autotune per kernel | Each op registers sweep ranges in `tune` crate |
+| M7 | Graph executor | Static layer loop; pipelines/descriptors cached; **one command buffer per token**; KV cache allocation |
+| M8 | GGUF loader subset | One arch (Llama), Q4_K_M = **Q4_K + Q6_K + F32**; mmap + upload to device; **BPE tokenizer from GGUF vocab/merges** (Llama-3 pre-tokenizer regex) + greedy sampler |
+| M9 | End-to-end decode | Greedy tokens match llama.cpp for ≥64 tokens on 3 fixed prompts **and** per-step top-k logits within tolerance (dump via `llama-eval-callback` or equivalent) |
+
+**Solo rule:** One quant mix, one architecture until M9 passes. Add Q5/Q8 and Mistral after wedge benches.
+
+Refs: [workstreams/memory-tiling.md](workstreams/memory-tiling.md), [ggml-vulkan-notes.md](ggml-vulkan-notes.md)
+
+**Exit gate:** M9 + decode tokens/s within ~2× of llama.cpp Vulkan on 4090 for the same model (honest baseline), or a clear bottleneck documented in RESULTS. Prefill gap may stay larger until cooperative-matrix variants land (Phase 5.1).
+
+---
+
+## Phase 3 — Residency wedge (months 6–10)
+
+**Theme:** **Kill-the-monopoly slice #1**: best inference under a VRAM cap, **in the scenario M2b showed is winnable**.
+
+| ID | Milestone | Done when |
+|----|-----------|-----------|
+| M10 | Budget allocator | Enforce `vram_budget_bytes`; track `VK_EXT_memory_budget` heap usage; no silent OOM / no WDDM demotion during benches. `gpu-allocator` vs custom decided here |
+| M11 | Block residency | Layer/weight shards 64–256 MB; **cost model** chooses resident vs streamed per tensor (lookahead order is known in a static graph, so prefer it over LRU) |
+| M12 | Copy/compute overlap | Second logical queue on the **dedicated transfer family**; timeline semaphores; pinned staging ring; prefetch layer *N+1* during *N*; Nsight shows overlap |
+| M13 | **Wedge benchmark** | Scenario chosen in M2b (likely candidates: prefill/batched-decode throughput for 70B-Q4 under 16 GB, or multi-tenant 8 GB slices). Baseline: **llama.cpp Vulkan with best `-ngl`/`-ot` partial offload** on the same box; CUDA llama.cpp too if same config is possible. Report tokens/s **and** the PCIe/DRAM roofline for the scenario |
+
+Refs: [workstreams/memory-orchestration.md](workstreams/memory-orchestration.md)
+
+**Exit gate:** M13 shows **you win on tokens/s under cap** against the strongest llama.cpp config, not a strawman.
+
+---
+
+## Phase 4 — Adoption surface (months 9–12)
+
+**Theme:** People can run it without reading your source.
+
+| ID | Milestone | Done when |
+|----|-----------|-----------|
+| M14 | `serve` | OpenAI-compatible `/v1/chat/completions` (minimal, streaming SSE); chat template from GGUF metadata |
+| M15 | Repro bundle | Script + model hash + profile DB + expected tokens/s band; runs on Linux and Windows |
+| M16 | AMD day 1 | W7800/W7900: same SPIR-V variant set, autotune run on card, commit `profiles/device/w7900.json` + autotune JSON |
+
+**Exit gate:** External reader reproduces M13 or M15 numbers on 4090 from your repo instructions.
+
+---
+
+## Phase 5 — Widen the pie (year 2+, still solo-paced)
+
+Prioritize in order when prior phase exit gates hold:
+
+1. **Prefill fast path**: `VK_KHR_cooperative_matrix` GEMM variants (4090 tensor cores, RDNA3 WMMA), then blocked FMHA / flash-style attention; autotune block sizes.
+2. **More quants**: Q5_K, Q8_0, IQ quants as demand dictates; `VK_KHR_shader_integer_dot_product` variants.
+3. **MoE / GQA variants**: only after the dense 8B path is boring. MoE expert streaming may be the strongest wedge story; revisit after M13.
+4. **Multi-GPU**: copy-engine staging first; true collectives last.
+5. **Intel / other Vulkan**: autotune DB row per vendor; same SPIR-V variants.
+
+---
+
+## Weekly rhythm (solo)
+
+| Day | Focus |
+|-----|--------|
+| Mon | One milestone task; update PLAN checkbox in git |
+| Wed | One autotune or profile regression run |
+| Fri | One RESULTS row or ggml note |
+
+---
+
+## Critical path (do not reorder)
+
+```text
+M1 → M2 → M2b → M3 → M4 → M4a → M4b → M6 → M7 → M8 → M9 → M10 → M11 → M12 → M13
+```
+
+Parallel **read-only**: ggml-vulkan notes, Nsight on stock llama.cpp (feeds M6/M13 expectations). M2b's llama.cpp runs double as the first ggml profiling session.
+
+---
+
+## Crate layout (target)
+
+```text
+crates/
+  runtime/     # Vulkan device, queues, shaders, submit
+  graph/       # Layer graph, tensor handles
+  kernels/     # Shader metadata + dispatch builders
+  tune/        # Autotune CLI + search + profile DB
+  gguf/        # Loader + tokenizer (subset)
+  serve/       # HTTP (later)
+```
+
+Start monolithic; split crates when `tune` and `runtime` fight for compile time.
+
+---
+
+## Risk register (solo)
+
+| Risk | Mitigation |
+|------|------------|
+| Scope explosion | One arch, one quant mix until M9 |
+| **Wedge doesn't exist at batch 1** (PCIe < CPU DRAM bandwidth) | M2b numbers before Phase 3; pick a batched/prefill/multi-tenant scenario; cost-model residency |
+| Perf despair vs CUDA | Lead messaging with **VRAM cap** and **AMD** until NVIDIA parity tightens |
+| Prefill gap without tensor cores | Accept until Phase 5.1; report decode and prefill separately |
+| Autotune busywork | Cap sweep grid; version profiles; CI only on GEMM/GEMV + one attention case |
+| AMD wave64 surprises | `requiredSubgroupSize = 32` from M3; dossier records supported range |
+| WDDM memory demotion / TDR on Windows | `VK_EXT_memory_budget`; short dispatches; publish benches from Linux too |
+| Burnout | Ship M13 wedge before FMHA perfection |
+| Driver bugs | Validation layers from M1a; RenderDoc + minimal SPIR-V captures; vendor issue per GPU |
+
+---
+
+## Milestone checklist
+
+Copy to issues or `.task.md` as you go.
+
+- [x] M1 smoke (4090)
+- [ ] M0 toolchain (git init, Vulkan SDK) + M1a validation layers
+- [ ] M2 dossier
+- [ ] M2b wedge feasibility → M13 scenario locked
+- [ ] M3 subgroup-32 reduction + GPU timestamps + GLSL toolchain
+- [ ] M4–M5 GEMM/GEMV + autotune v1
+- [ ] M6–M9 Kernel MVP + GGUF decode
+- [ ] M10–M13 Residency wedge benchmark
+- [ ] M14–M16 Serve + reproduce + AMD

@@ -1,0 +1,241 @@
+use anyhow::{bail, Context, Result};
+use ash::vk;
+use ash::{Device, Entry, Instance};
+use std::ffi::CStr;
+
+pub struct DeviceContext {
+    pub entry: Entry,
+    pub instance: Instance,
+    pub physical_device: vk::PhysicalDevice,
+    pub device: Device,
+    pub compute_queue: vk::Queue,
+    pub compute_queue_family: u32,
+    pub properties: vk::PhysicalDeviceProperties,
+    pub summary: PhysicalDeviceSummary,
+}
+
+#[derive(Debug, Clone)]
+pub struct PhysicalDeviceSummary {
+    pub device_name: String,
+    pub api_version: u32,
+    pub driver_version: u32,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub subgroup_size: u32,
+    pub max_compute_shared_memory_size: u32,
+}
+
+impl DeviceContext {
+    pub fn bootstrap() -> Result<Self> {
+        let entry = unsafe { Entry::load().context("load Vulkan entry")? };
+
+        let app_info = vk::ApplicationInfo::default()
+            .application_name(c"vulkan-llm-smoke")
+            .engine_name(c"vulkan-llm-runtime")
+            .api_version(vk::API_VERSION_1_3);
+
+        let instance = unsafe {
+            entry
+                .create_instance(&vk::InstanceCreateInfo::default().application_info(&app_info), None)
+                .context("create Vulkan instance")?
+        };
+
+        let physical_devices = unsafe { instance.enumerate_physical_devices()? };
+        if physical_devices.is_empty() {
+            anyhow::bail!("no Vulkan physical devices");
+        }
+
+        let physical_device =
+            select_physical_device(&instance, &physical_devices).with_context(|| {
+                format!(
+                    "select Vulkan device (set VULKAN_LLM_DEVICE_INDEX or VULKAN_LLM_PREFER_VENDOR=amd|nvidia; see docs/testing-amd.md)"
+                )
+            })?;
+
+        let queue_family = physical_device
+            .queue_families
+            .iter()
+            .position(|qf| qf.queue_flags.contains(vk::QueueFlags::COMPUTE))
+            .context("no compute queue family")? as u32;
+
+        let queue_priorities = [1.0f32];
+        let queue_info = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(queue_family)
+            .queue_priorities(&queue_priorities);
+
+        let device = unsafe {
+            instance
+                .create_device(
+                    physical_device.handle,
+                    &vk::DeviceCreateInfo::default().queue_create_infos(&[queue_info]),
+                    None,
+                )
+                .context("create logical device")?
+        };
+
+        let compute_queue = unsafe { device.get_device_queue(queue_family, 0) };
+
+        let properties =
+            unsafe { instance.get_physical_device_properties(physical_device.handle) };
+
+        let summary = query_summary(&instance, physical_device.handle, &properties)?;
+
+        Ok(Self {
+            entry,
+            instance,
+            physical_device: physical_device.handle,
+            device,
+            compute_queue,
+            compute_queue_family: queue_family,
+            properties,
+            summary,
+        })
+    }
+
+    pub fn device_name(&self) -> &CStr {
+        unsafe { CStr::from_ptr(self.properties.device_name.as_ptr()) }
+    }
+}
+
+impl Drop for DeviceContext {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+struct PDScore {
+    handle: vk::PhysicalDevice,
+    queue_families: Vec<vk::QueueFamilyProperties>,
+}
+
+const VENDOR_AMD: u32 = 0x1002;
+const VENDOR_NVIDIA: u32 = 0x10DE;
+
+fn select_physical_device(
+    instance: &Instance,
+    devices: &[vk::PhysicalDevice],
+) -> Result<PDScore> {
+    let candidates = enumerate_compute_devices(instance, devices)?;
+    if candidates.is_empty() {
+        bail!("no Vulkan device with a compute queue");
+    }
+
+    if let Ok(index) = std::env::var("VULKAN_LLM_DEVICE_INDEX") {
+        let index: usize = index.parse().context("VULKAN_LLM_DEVICE_INDEX must be a usize")?;
+        return candidates
+            .into_iter()
+            .find(|c| c.index == index)
+            .map(|c| c.pd)
+            .with_context(|| format!("no compute-capable device at index {index}"));
+    }
+
+    if let Ok(vendor) = std::env::var("VULKAN_LLM_PREFER_VENDOR") {
+        let vendor_id = match vendor.to_ascii_lowercase().as_str() {
+            "amd" | "1002" => VENDOR_AMD,
+            "nvidia" | "10de" => VENDOR_NVIDIA,
+            other => bail!("unknown VULKAN_LLM_PREFER_VENDOR={other:?} (use amd or nvidia)"),
+        };
+        return pick_by_vendor(instance, candidates, vendor_id);
+    }
+
+    pick_by_default_score(instance, candidates)
+}
+
+struct Candidate {
+    index: usize,
+    pd: PDScore,
+    vendor_id: u32,
+}
+
+fn enumerate_compute_devices(
+    instance: &Instance,
+    devices: &[vk::PhysicalDevice],
+) -> Result<Vec<Candidate>> {
+    let mut out = Vec::new();
+    for (index, &pdev) in devices.iter().enumerate() {
+        let props = unsafe { instance.get_physical_device_properties(pdev) };
+        let queue_families =
+            unsafe { instance.get_physical_device_queue_family_properties(pdev) };
+        let has_compute = queue_families
+            .iter()
+            .any(|qf| qf.queue_flags.contains(vk::QueueFlags::COMPUTE));
+        if !has_compute {
+            continue;
+        }
+        out.push(Candidate {
+            index,
+            vendor_id: props.vendor_id,
+            pd: PDScore {
+                handle: pdev,
+                queue_families,
+            },
+        });
+    }
+    Ok(out)
+}
+
+fn pick_by_vendor(
+    instance: &Instance,
+    mut candidates: Vec<Candidate>,
+    vendor_id: u32,
+) -> Result<PDScore> {
+    candidates.retain(|c| c.vendor_id == vendor_id);
+    if candidates.is_empty() {
+        bail!("no compute device for vendor_id 0x{vendor_id:04X}");
+    }
+    pick_by_default_score(instance, candidates)
+}
+
+fn pick_by_default_score(instance: &Instance, candidates: Vec<Candidate>) -> Result<PDScore> {
+    let mut best: Option<(i32, PDScore)> = None;
+
+    for c in candidates {
+        let props = unsafe { instance.get_physical_device_properties(c.pd.handle) };
+        let mut score = 0i32;
+        match props.device_type {
+            vk::PhysicalDeviceType::DISCRETE_GPU => score += 100,
+            vk::PhysicalDeviceType::INTEGRATED_GPU => score += 10,
+            _ => {}
+        }
+        if props.vendor_id == VENDOR_NVIDIA {
+            score += 5;
+        }
+
+        if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+            best = Some((score, c.pd));
+        }
+    }
+
+    best.map(|(_, pd)| pd)
+        .context("no suitable Vulkan compute device")
+}
+
+fn query_summary(
+    instance: &Instance,
+    pdev: vk::PhysicalDevice,
+    properties: &vk::PhysicalDeviceProperties,
+) -> Result<PhysicalDeviceSummary> {
+    let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+    let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
+
+    unsafe {
+        instance.get_physical_device_properties2(pdev, &mut props2);
+    }
+
+    let name = unsafe { CStr::from_ptr(properties.device_name.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+
+    Ok(PhysicalDeviceSummary {
+        device_name: name,
+        api_version: properties.api_version,
+        driver_version: properties.driver_version,
+        vendor_id: properties.vendor_id,
+        device_id: properties.device_id,
+        subgroup_size: subgroup.subgroup_size,
+        max_compute_shared_memory_size: properties.limits.max_compute_shared_memory_size,
+    })
+}

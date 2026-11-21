@@ -1,0 +1,47 @@
+# GPU tuning profiles — SPIR-V stays fixed; these constants change per device.
+# See docs/workstreams/memory-tiling.md
+
+profiles:
+  rtx4090_restricted_8gb:
+    vram_budget_bytes: 8589934592  # 8 GiB
+    workgroup: { x: 16, y: 16, z: 1 }
+    gemm: { tile_m: 64, tile_n: 64, tile_k: 16, k_unroll: 4, vector_width: 4 }
+    lds: { bytes_a: 0, bytes_b: 0, bytes_acc: 0 }  # fill after first sweep
+    attention: { block_q: 64, block_kv: 64, softmax_subgroup_tile: 32 }
+    notes: "Stress paging orchestrator on 4090"
+
+  rtx4090_restricted_16gb:
+    vram_budget_bytes: 17179869184  # 16 GiB
+    workgroup: { x: 16, y: 16, z: 1 }
+    gemm: { tile_m: 64, tile_n: 64, tile_k: 16, k_unroll: 4, vector_width: 4 }
+    lds: { bytes_a: 0, bytes_b: 0, bytes_acc: 0 }
+    attention: { block_q: 64, block_kv: 64, softmax_subgroup_tile: 32 }
+    notes: "Mid cap before full 24 GB"
+
+  rtx4090_full:
+    vram_budget_bytes: 25769803776  # 24 GiB (logical cap; enforce in allocator if lower)
+    workgroup: { x: 16, y: 16, z: 1 }
+    gemm: { tile_m: 64, tile_n: 64, tile_k: 16, k_unroll: 4, vector_width: 4 }
+    lds: { bytes_a: 0, bytes_b: 0, bytes_acc: 0 }
+    attention: { block_q: 64, block_kv: 64, softmax_subgroup_tile: 32 }
+    notes: "Roofline baseline on testbed"
+
+  w7800:
+    vram_budget_bytes: 34359738368  # 32 GiB — confirm SKU
+    workgroup: { x: 16, y: 16, z: 1 }
+    gemm: { tile_m: 64, tile_n: 64, tile_k: 16, k_unroll: 4, vector_width: 4 }
+    lds: { bytes_a: 0, bytes_b: 0, bytes_acc: 0 }
+    attention: { block_q: 64, block_kv: 64, softmax_subgroup_tile: 32 }
+    notes: "PLACEHOLDER — retune LDS/workgroup after AMD bring-up"
+
+  w7900:
+    vram_budget_bytes: 51539607552  # 48 GiB — confirm SKU
+    workgroup: { x: 16, y: 16, z: 1 }
+    gemm: { tile_m: 64, tile_n: 64, tile_k: 16, k_unroll: 4, vector_width: 4 }
+    lds: { bytes_a: 0, bytes_b: 0, bytes_acc: 0 }
+    attention: { block_q: 64, block_kv: 64, softmax_subgroup_tile: 32 }
+    notes: "PLACEHOLDER — retune LDS/workgroup after AMD bring-up"
+
+defaults:
+  active_profile: rtx4090_full
+  subgroup_size: 32
