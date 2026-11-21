@@ -29,9 +29,10 @@ subgroup_size: 32
 
 ### 2. M0 leftovers + M1a (~half day) ← **start here**
 
-- [ ] `git init` + first commit (PLAN's weekly rhythm assumes git).
-- [ ] Install LunarG Vulkan SDK (needed for `glslc` at M3 and for validation layers).
-- [ ] Enable `VK_LAYER_KHRONOS_validation` + debug-utils messenger in debug builds (env toggle, e.g. `VULKAN_LLM_VALIDATION=1`); smoke must run validation-clean.
+- [x] `git init` + first commit (PLAN's weekly rhythm assumes git).
+- [x] Install LunarG Vulkan SDK 1.4.363.0 (`C:\VulkanSDK\1.4.363.0`, via `winget install KhronosGroup.VulkanSDK`).
+- [x] Enable `VK_LAYER_KHRONOS_validation` + debug-utils messenger behind `VULKAN_LLM_VALIDATION=1` ([crates/runtime/src/debug.rs](../crates/runtime/src/debug.rs)). Smoke counts validation warnings/errors (including teardown leak reports) and exits non-zero if any. Falls back with a warning when the layer isn't installed.
+- [x] `$env:VULKAN_LLM_VALIDATION=1; cargo run -p vulkan-llm-runtime --bin vulkan-llm-smoke` prints `validation: on, 0 issue(s)` on the RTX 4090 (2026-11-21). **M0/M1a closed; next is M2.**
 
 ### 3. M2 — Device dossier (~1 day)
 
@@ -94,7 +95,8 @@ Full checklist: [PLAN.md](PLAN.md#milestone-checklist)
 | Var | Purpose |
 |-----|---------|
 | `VULKAN_SDK` | LunarG SDK path; **required from M3** (`glslc`), recommended now (validation layers) |
-| `RUST_LOG` | `info` default on smoke binary |
+| `RUST_LOG` | `info` default on smoke binary (`RUST_LOG=vulkan=debug` shows validation info messages) |
+| `VULKAN_LLM_VALIDATION` | `1` enables `VK_LAYER_KHRONOS_validation` + debug-utils messenger (needs the SDK) |
 | `VULKAN_LLM_PREFER_VENDOR` | `amd` or `nvidia` when both GPUs are installed; see [testing-amd.md](testing-amd.md) |
 | `VULKAN_LLM_DEVICE_INDEX` | Force Vulkan physical device index |
 

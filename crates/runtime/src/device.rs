@@ -3,6 +3,8 @@ use ash::vk;
 use ash::{Device, Entry, Instance};
 use std::ffi::CStr;
 
+use crate::debug::{self, DebugConfig, DebugMessenger};
+
 pub struct DeviceContext {
     pub entry: Entry,
     pub instance: Instance,
@@ -12,6 +14,8 @@ pub struct DeviceContext {
     pub compute_queue_family: u32,
     pub properties: vk::PhysicalDeviceProperties,
     pub summary: PhysicalDeviceSummary,
+    /// Present when `VULKAN_LLM_VALIDATION=1` and the validation layer is installed.
+    debug_messenger: Option<DebugMessenger>,
 }
 
 #[derive(Debug, Clone)]
@@ -34,10 +38,35 @@ impl DeviceContext {
             .engine_name(c"vulkan-llm-runtime")
             .api_version(vk::API_VERSION_1_3);
 
+        let debug_config = DebugConfig::detect(&entry);
+        let layer_ptrs: Vec<_> = debug_config.layers.iter().map(|s| s.as_ptr()).collect();
+        let ext_ptrs: Vec<_> = debug_config.extensions.iter().map(|s| s.as_ptr()).collect();
+        let mut instance_messenger_info = debug::messenger_create_info();
+
+        let mut instance_info = vk::InstanceCreateInfo::default()
+            .application_info(&app_info)
+            .enabled_layer_names(&layer_ptrs)
+            .enabled_extension_names(&ext_ptrs);
+        if debug_config.messenger {
+            instance_info = instance_info.push_next(&mut instance_messenger_info);
+        }
+
         let instance = unsafe {
             entry
-                .create_instance(&vk::InstanceCreateInfo::default().application_info(&app_info), None)
+                .create_instance(&instance_info, None)
                 .context("create Vulkan instance")?
+        };
+
+        let debug_messenger = if debug_config.messenger {
+            match DebugMessenger::new(&entry, &instance) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    unsafe { instance.destroy_instance(None) };
+                    return Err(e.context("create debug-utils messenger"));
+                }
+            }
+        } else {
+            None
         };
 
         let physical_devices = unsafe { instance.enumerate_physical_devices()? };
@@ -89,7 +118,13 @@ impl DeviceContext {
             compute_queue_family: queue_family,
             properties,
             summary,
+            debug_messenger,
         })
+    }
+
+    /// Whether validation layers + messenger are active for this context.
+    pub fn validation_enabled(&self) -> bool {
+        self.debug_messenger.is_some()
     }
 
     pub fn device_name(&self) -> &CStr {
@@ -101,6 +136,9 @@ impl Drop for DeviceContext {
     fn drop(&mut self) {
         unsafe {
             self.device.destroy_device(None);
+            if let Some(m) = self.debug_messenger.as_mut() {
+                m.destroy();
+            }
             self.instance.destroy_instance(None);
         }
     }
