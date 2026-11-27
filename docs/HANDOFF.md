@@ -13,7 +13,7 @@ Paused mid-M2b so the 4090 was free for the Dr Light tests. **Once the Dr Light 
    ```
    `-ncmoe 0` = fully on GPU (fits in 24 GB), `14` ≈ 16 GB VRAM cap, `48` = all experts on CPU. Then `llama-batched-bench` for batch 8–32 decode. M2b still needs a **Vulkan** llama.cpp build for the like-for-like baseline (get one, e.g. the official release zip).
 2. Add RESULTS rows: the 4090 `reduce` + PCIe numbers below, plus the llama.cpp runs.
-3. **Plan change you asked for: tests use Qwen 30B.** Not written into PLAN yet. Proposal: Qwen3-30B-A3B (`qwen3moe` arch, Q4_K_M) becomes the M8/M9 end-to-end test model and the M13 wedge model, replacing Llama-3 8B. Qwen3-8B Q4_K_M (dense `qwen3`, same tokenizer + attention, also on disk under `models\conversational\`) is the fast bring-up model. That pulls MoE ops (router top-k, expert-gather GEMV) and QK-norm into M6, and swaps the tokenizer to the Qwen2 BPE pre-tokenizer. The 17.3 GB file won't fit the 680M's ~12 GB host-visible heap, so the 680M uses Qwen3-8B.
+3. ~~Plan change: tests use Qwen 30B~~ ✓ applied to PLAN (2026-11-27): see [PLAN § Test models](PLAN.md#test-models). Qwen3-30B-A3B is the M2b/M9/M13 model, dense Qwen3-8B is for bring-up and the 680M, and M6 gains QK-norm + MoE ops. M4 GEMV tests should use the Qwen3 shapes listed there.
 4. Napkin model (PCIe ~23.5 GB/s vs CPU-expert offload) → **lock the M13 scenario** in PLAN.
 
 ### 4090 numbers from this session (not yet in RESULTS)

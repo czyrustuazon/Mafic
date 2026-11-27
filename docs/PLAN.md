@@ -58,7 +58,23 @@ Reviewed against the repo at M1. The overall shape (harness → autotune → dec
 | 5 | **The decode path was under-specified.** Batch-1 decode is dominated by **quantized GEMV** (memory-bound), not tiled GEMM. Q4_K_M files also contain **Q6_K** tensors. There was no tokenizer, attention/KV cache, SwiGLU, or embedding lookup. | M4 covers GEMM *and* GEMV. M6 lists the full Llama op set. M8 requires Q4_K **and** Q6_K plus a GGUF-vocab BPE tokenizer. M9 compares **logits** as well as tokens. |
 | 6 | **The critical path skipped M7 and M12.** You can't decode without the graph executor (M7), and copy/compute overlap (M12) is what makes paging competitive. | Critical path updated below (and in `.task.md`). |
 | 7 | **Windows WDDM can silently demote VRAM to system memory**, which breaks "no silent OOM" and skews benchmarks. | M10 uses `VK_EXT_memory_budget`; wedge benches log heap budget/usage (and are re-run on Linux before publishing). |
+| 9 | **(2026-11-27) Test model changed to Qwen 30B.** Requested change: tests use Qwen3-30B-A3B instead of Llama-3 8B. It's an MoE (`qwen3moe`, 48 layers, 128 experts, 8 active, ~3.3B active params). Q4_K_M is ~17–18.6 GB, which fits the 4090 whole but **not a 16 GB cap**, so it doubles as the natural M13 wedge model (expert streaming). | See [Test models](#test-models). M6 adds QK-norm and MoE ops. M8 targets `qwen3` + `qwen3moe` with the Qwen2 BPE pre-tokenizer. M9 and M13 run on Qwen3-30B-A3B. Bring-up and the 680M use dense Qwen3-8B. |
 | 8 | **Repo hygiene contradictions:** `.gitignore` ignored device dossiers and `shaders/spv/` that the plan says to commit/archive. The tune command differed between docs. `rust-version = 1.75` but the code uses C-string literals (1.77+). The project is not a git repo yet. | Fixed `.gitignore` and `rust-version`. SPIR-V stays a build artifact, linked to the DB via `spv_hash`. One tune command: `cargo run -p vulkan-llm-tune --`. Run `git init` before M2. |
+
+---
+
+## Test models
+
+Correctness and benchmark tests target **Qwen 30B**: one architecture family (Qwen3), with a dense model for bring-up and the MoE for acceptance.
+
+| Role | Model | GGUF arch | Size (Q4_K_M) | Where used |
+|------|-------|-----------|---------------|------------|
+| **Acceptance / wedge** | **Qwen3-30B-A3B** (local file: `Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf`) | `qwen3moe` | 17.3 GB | M9 parity vs llama.cpp, M2b baseline, M13 wedge (4090, full and 16 GB cap) |
+| Bring-up | Qwen3-8B | `qwen3` (dense) | 4.7 GB | First M8/M9 green on both boxes; the 680M's end-to-end model (the 30B doesn't fit its ~12 GB host-visible heap) |
+
+Shapes to tune for and test (Qwen3-30B-A3B, from the model config; confirm from GGUF metadata at M8): hidden 2048; 32 query heads and 4 KV heads, head_dim 128 (q 4096, kv 512); per-expert FFN 768; 128 experts, top-8; vocab 151 936; RoPE θ = 1e6; RMS-norm eps 1e-6. M4/M4a GEMV shape buckets should include these (2048→4096, 2048→512, 4096→2048, 2048→768 per expert, 768→2048, 2048→151 936).
+
+Both models share the attention block (GQA + per-head **QK RMS-norm**), the tokenizer (byte-level BPE, Qwen2 pre-tokenizer regex) and the chat template, so the dense model de-risks everything except routing.
 
 ---
 
@@ -72,7 +88,7 @@ Reviewed against the repo at M1. The overall shape (harness → autotune → dec
 | M1 | Compute harness | `vkCmdDispatch` smoke test; fence ✓ (done) |
 | M1a | Debug hygiene | `VK_LAYER_KHRONOS_validation` + debug-utils messenger enabled in debug builds (env toggle); smoke is validation-clean |
 | M2 | Device dossier | Dump limits, queue families (incl. **dedicated transfer** family), memory heaps/types (incl. device-local+host-visible / ReBAR), `timestampPeriod`, subgroup props (`subgroupSize`, `min/maxSubgroupSize`, `requiredSubgroupSizeStages`, supported ops), feature support for `shaderFloat16`, `storageBuffer16BitAccess`, `shaderInt8`/8-bit storage, `VK_KHR_cooperative_matrix`, `VK_KHR_shader_integer_dot_product`, `VK_EXT_memory_budget` → `profiles/device/<name>.json` |
-| M2b | **Wedge feasibility** | Measure pinned H2D/D2H bandwidth (one 256 MB copy loop on transfer queue). Run llama.cpp (Vulkan) on 4090 with a model larger than the cap using `-ngl` partial offload (and `-ot` for an MoE) at batch 1, batch 8–32, and prefill. Write the napkin model in RESULTS and **pick the M13 scenario** |
+| M2b | **Wedge feasibility** | Measure pinned H2D/D2H bandwidth (one 256 MB copy loop on transfer queue) ✓ `vulkan-llm-pcie`. Run llama.cpp (Vulkan) on 4090 with **Qwen3-30B-A3B Q4_K_M** at full VRAM and under a 16 GB cap (`-ngl 99` + `--n-cpu-moe` / `-ot exps=CPU`) at batch 1, batch 8–32, and prefill. Write the napkin model in RESULTS and **pick the M13 scenario** |
 | M3 | Subgroup-32 kernel + timers | GLSL toolchain in place; `subgroupAdd` reduction matches CPU; pipeline created with `requiredSubgroupSize = 32` (subgroup-size-control enabled); GPU timestamps around dispatch reported in ns |
 
 **Exit gate:** M1–M3 green and M2b written up before any GEMM work.
@@ -94,7 +110,7 @@ Refs: [workstreams/subgroup-wave32.md](workstreams/subgroup-wave32.md), [profili
 
 | ID | Milestone | Done when |
 |----|-----------|-----------|
-| M4 | Parametric GEMM + GEMV | FP16/FP32 tiled GEMM **and** a matrix-vector kernel (decode shape, M=1); correct vs CPU; tiles/workgroup via spec constants |
+| M4 | Parametric GEMM + GEMV | FP16/FP32 tiled GEMM **and** a matrix-vector kernel (decode shape, M=1); correct vs CPU on the [Qwen3-30B-A3B shapes](#test-models); tiles/workgroup via spec constants |
 | M4a | **Autotune harness v1** | `cargo run -p vulkan-llm-tune -- --kernel gemm --grid small` sweeps ≤200 configs, writes `profiles/autotune/<device>.json` |
 | M4b | Profile loader | Runtime picks best cached `(variant, params)` for `(device_fingerprint, kernel, dtype, shape bucket)`; falls back to YAML seed |
 | M5 | Roofline baseline | Top GEMM *and* GEMV config in [profiling/RESULTS.md](../profiling/RESULTS.md) as % of peak BW / FLOPs; bottleneck tagged |
@@ -114,21 +130,21 @@ Detail: [strategy/autotuning.md](strategy/autotuning.md)
 
 ## Phase 2 — Inference kernel MVP (months 3–8)
 
-**Theme:** Enough graph to run a **small GGUF** (Llama-3.x 8B, Q4_K_M) correctly.
+**Theme:** Enough graph to run **Qwen3-30B-A3B (Q4_K_M)** correctly, brought up on dense Qwen3-8B first. See [Test models](#test-models).
 
 | ID | Milestone | Done when |
 |----|-----------|-----------|
-| M6 | Op set v1 | Embedding lookup (get_rows), RMS norm, RoPE, attention (naive, GQA-aware; KV cache write + read), softmax (subgroup-32), SwiGLU/SiLU-mul, residual add, **fused dequant GEMV** (Q4_K, Q6_K) for decode, dequant + GEMM for prefill |
-| M6a | Autotune per kernel | Each op registers sweep ranges in `tune` crate |
-| M7 | Graph executor | Static layer loop; pipelines/descriptors cached; **one command buffer per token**; KV cache allocation |
-| M8 | GGUF loader subset | One arch (Llama), Q4_K_M = **Q4_K + Q6_K + F32**; mmap + upload to device; **BPE tokenizer from GGUF vocab/merges** (Llama-3 pre-tokenizer regex) + greedy sampler |
-| M9 | End-to-end decode | Greedy tokens match llama.cpp for ≥64 tokens on 3 fixed prompts **and** per-step top-k logits within tolerance (dump via `llama-eval-callback` or equivalent) |
+| M6 | Op set v1 | Embedding lookup (get_rows), RMS norm (incl. per-head **QK-norm**), RoPE (NeoX, θ=1e6), attention (naive, GQA-aware; KV cache write + read), softmax (subgroup-32), SwiGLU/SiLU-mul, residual add, **fused dequant GEMV** (Q4_K, Q6_K) for decode, dequant + GEMM for prefill. **MoE:** router GEMV + softmax + top-8 select (renormalized weights), **expert-gather GEMV** (per-token expert ids index the stacked `ffn_*_exps` tensors, like ggml `mul_mat_id`), weighted expert sum |
+| M6a | Autotune per kernel | Each op registers sweep ranges in `tune` crate (expert GEMV tuned at the 2048↔768 expert shapes) |
+| M7 | Graph executor | Static layer loop; pipelines/descriptors cached; **one command buffer per token**; KV cache allocation; data-dependent expert ids stay on the GPU (indirect indexing, no host round-trip per layer) |
+| M8 | GGUF loader subset | Qwen3 family only (`qwen3` dense + `qwen3moe`); Q4_K_M quant mix (expected **Q4_K + Q6_K + F32**; confirm by dumping the GGUF tensor types and add whatever else appears); mmap + upload to device, splitting tensors over the 680M's 2 GiB allocation cap; **byte-level BPE tokenizer from GGUF vocab/merges** (Qwen2 pre-tokenizer regex) + greedy sampler |
+| M9 | End-to-end decode | First on **Qwen3-8B** (both boxes), then **Qwen3-30B-A3B** on the 4090. Greedy tokens match llama.cpp for ≥64 tokens on 3 fixed prompts **and** per-step top-k logits within tolerance (dump via `llama-eval-callback` or equivalent). Also compare the selected expert ids per layer for the first tokens |
 
-**Solo rule:** One quant mix, one architecture until M9 passes. Add Q5/Q8 and Mistral after wedge benches.
+**Solo rule:** One quant mix, one architecture family (Qwen3) until M9 passes. Add Q5/Q8, Llama and Mistral after wedge benches.
 
 Refs: [workstreams/memory-tiling.md](workstreams/memory-tiling.md), [ggml-vulkan-notes.md](ggml-vulkan-notes.md)
 
-**Exit gate:** M9 + decode tokens/s within ~2× of llama.cpp Vulkan on 4090 for the same model (honest baseline), or a clear bottleneck documented in RESULTS. Prefill gap may stay larger until cooperative-matrix variants land (Phase 5.1).
+**Exit gate:** M9 on Qwen3-30B-A3B + decode tokens/s within ~2× of llama.cpp Vulkan on 4090 for the same model (honest baseline), or a clear bottleneck documented in RESULTS. Prefill gap may stay larger until cooperative-matrix variants land (Phase 5.1).
 
 ---
 
@@ -141,7 +157,7 @@ Refs: [workstreams/memory-tiling.md](workstreams/memory-tiling.md), [ggml-vulkan
 | M10 | Budget allocator | Enforce `vram_budget_bytes`; track `VK_EXT_memory_budget` heap usage; no silent OOM / no WDDM demotion during benches. `gpu-allocator` vs custom decided here |
 | M11 | Block residency | Layer/weight shards 64–256 MB; **cost model** chooses resident vs streamed per tensor (lookahead order is known in a static graph, so prefer it over LRU) |
 | M12 | Copy/compute overlap | Second logical queue on the **dedicated transfer family**; timeline semaphores; pinned staging ring; prefetch layer *N+1* during *N*; Nsight shows overlap |
-| M13 | **Wedge benchmark** | Scenario chosen in M2b (likely candidates: prefill/batched-decode throughput for 70B-Q4 under 16 GB, or multi-tenant 8 GB slices). Baseline: **llama.cpp Vulkan with best `-ngl`/`-ot` partial offload** on the same box; CUDA llama.cpp too if same config is possible. Report tokens/s **and** the PCIe/DRAM roofline for the scenario |
+| M13 | **Wedge benchmark** | Scenario chosen in M2b. Primary model **Qwen3-30B-A3B Q4_K_M under a 16 GB cap** (~1–2 GB of experts must live off-GPU: expert streaming/caching vs llama.cpp `--n-cpu-moe`). Other candidates: prefill/batched-decode throughput, or multi-tenant 8 GB slices. Baseline: **llama.cpp Vulkan with best `-ngl`/`-ot` partial offload** on the same box; CUDA llama.cpp too if same config is possible. Report tokens/s **and** the PCIe/DRAM roofline for the scenario |
 
 Refs: [workstreams/memory-orchestration.md](workstreams/memory-orchestration.md)
 
@@ -169,7 +185,7 @@ Prioritize in order when prior phase exit gates hold:
 
 1. **Prefill fast path**: `VK_KHR_cooperative_matrix` GEMM variants (4090 tensor cores, RDNA3 WMMA), then blocked FMHA / flash-style attention; autotune block sizes.
 2. **More quants**: Q5_K, Q8_0, IQ quants as demand dictates; `VK_KHR_shader_integer_dot_product` variants.
-3. **MoE / GQA variants**: only after the dense 8B path is boring. MoE expert streaming may be the strongest wedge story; revisit after M13.
+3. **More MoE / GQA variants**: basic MoE (Qwen3-30B-A3B) is now in Phase 2. Later: shared experts, other routers (DeepSeek, Qwen3.x MoE), and smarter expert caching informed by M13.
 4. **Multi-GPU**: copy-engine staging first; true collectives last.
 5. **Intel / other Vulkan**: autotune DB row per vendor; same SPIR-V variants.
 
@@ -215,7 +231,8 @@ Start monolithic; split crates when `tune` and `runtime` fight for compile time.
 
 | Risk | Mitigation |
 |------|------------|
-| Scope explosion | One arch, one quant mix until M9 |
+| Scope explosion | One arch family (Qwen3), one quant mix until M9 |
+| MoE adds routing/indexing bugs before the first token works | Bring up dense Qwen3-8B first (same attention + tokenizer); compare per-layer expert ids against llama.cpp |
 | **Wedge doesn't exist at batch 1** (PCIe < CPU DRAM bandwidth) | M2b numbers before Phase 3; pick a batched/prefill/multi-tenant scenario; cost-model residency |
 | Perf despair vs CUDA | Lead messaging with **VRAM cap** and **AMD** until NVIDIA parity tightens |
 | Prefill gap without tensor cores | Accept until Phase 5.1; report decode and prefill separately |
