@@ -232,10 +232,10 @@ Start monolithic; split crates when `tune` and `runtime` fight for compile time.
 Copy to issues or `.task.md` as you go.
 
 - [x] M1 smoke (4090)
-- [ ] M0 toolchain (git init, Vulkan SDK) + M1a validation layers
-- [ ] M2 dossier
+- [x] M0 toolchain (git init, Vulkan SDK) + M1a validation layers
+- [x] M2 dossier (680M 2026-11-27; 4090 re-run pending)
 - [ ] M2b wedge feasibility → M13 scenario locked
-- [ ] M3 subgroup-32 reduction + GPU timestamps + GLSL toolchain
+- [x] M3 subgroup-32 reduction + GPU timestamps + GLSL toolchain (680M 2026-11-27; 4090 re-run pending)
 - [ ] M4–M5 GEMM/GEMV + autotune v1
 - [ ] M6–M9 Kernel MVP + GGUF decode
 - [ ] M10–M13 Residency wedge benchmark

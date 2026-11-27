@@ -12,6 +12,8 @@ pub struct DeviceContext {
     pub device: Device,
     pub compute_queue: vk::Queue,
     pub compute_queue_family: u32,
+    /// Valid timestamp bits on `compute_queue_family` (0 = no timestamps).
+    pub timestamp_valid_bits: u32,
     pub properties: vk::PhysicalDeviceProperties,
     pub summary: PhysicalDeviceSummary,
     /// Present when `VULKAN_LLM_VALIDATION=1` and the validation layer is installed.
@@ -87,25 +89,39 @@ impl DeviceContext {
             .position(|qf| qf.queue_flags.contains(vk::QueueFlags::COMPUTE))
             .context("no compute queue family")? as u32;
 
+        let properties =
+            unsafe { instance.get_physical_device_properties(physical_device.handle) };
+        require_vulkan_13(&instance, physical_device.handle, &properties)?;
+
         let queue_priorities = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
             .queue_priorities(&queue_priorities);
 
+        // M3: subgroup-32 pipelines (requiredSubgroupSize), vkCmdWriteTimestamp2, and
+        // maintenance4 because glslc's vulkan1.3 target emits LocalSizeId for
+        // `local_size_x_id` (spec-constant workgroup sizes).
+        let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
+            .subgroup_size_control(true)
+            .compute_full_subgroups(true)
+            .synchronization2(true)
+            .maintenance4(true);
+
         let device = unsafe {
             instance
                 .create_device(
                     physical_device.handle,
-                    &vk::DeviceCreateInfo::default().queue_create_infos(&[queue_info]),
+                    &vk::DeviceCreateInfo::default()
+                        .queue_create_infos(&[queue_info])
+                        .push_next(&mut features13),
                     None,
                 )
                 .context("create logical device")?
         };
 
         let compute_queue = unsafe { device.get_device_queue(queue_family, 0) };
-
-        let properties =
-            unsafe { instance.get_physical_device_properties(physical_device.handle) };
+        let timestamp_valid_bits =
+            physical_device.queue_families[queue_family as usize].timestamp_valid_bits;
 
         let summary = query_summary(&instance, physical_device.handle, &properties)?;
 
@@ -116,6 +132,7 @@ impl DeviceContext {
             device,
             compute_queue,
             compute_queue_family: queue_family,
+            timestamp_valid_bits,
             properties,
             summary,
             debug_messenger,
@@ -249,6 +266,39 @@ fn pick_by_default_score(instance: &Instance, candidates: Vec<Candidate>) -> Res
 
     best.map(|(_, pd)| pd)
         .context("no suitable Vulkan compute device")
+}
+
+/// The runtime targets Vulkan 1.3: subgroup size control and synchronization2 are core there.
+fn require_vulkan_13(
+    instance: &Instance,
+    pdev: vk::PhysicalDevice,
+    properties: &vk::PhysicalDeviceProperties,
+) -> Result<()> {
+    let name = unsafe { CStr::from_ptr(properties.device_name.as_ptr()) }.to_string_lossy();
+    if properties.api_version < vk::API_VERSION_1_3 {
+        bail!(
+            "{name}: Vulkan 1.3 required, device reports {}.{}",
+            vk::api_version_major(properties.api_version),
+            vk::api_version_minor(properties.api_version)
+        );
+    }
+    let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+    let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f13);
+    unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
+    let missing: Vec<&str> = [
+        ("subgroupSizeControl", f13.subgroup_size_control),
+        ("computeFullSubgroups", f13.compute_full_subgroups),
+        ("synchronization2", f13.synchronization2),
+        ("maintenance4", f13.maintenance4),
+    ]
+    .into_iter()
+    .filter(|(_, v)| *v != vk::TRUE)
+    .map(|(n, _)| n)
+    .collect();
+    if !missing.is_empty() {
+        bail!("{name}: missing Vulkan 1.3 features {missing:?}");
+    }
+    Ok(())
 }
 
 fn query_summary(

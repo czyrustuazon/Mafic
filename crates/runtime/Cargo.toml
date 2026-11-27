@@ -7,13 +7,23 @@ edition.workspace = true
 name = "vulkan-llm-smoke"
 path = "src/bin/smoke.rs"
 
+[[bin]]
+name = "vulkan-llm-dossier"
+path = "src/bin/dossier.rs"
+
+[[bin]]
+name = "vulkan-llm-reduce"
+path = "src/bin/reduce.rs"
+
 [dependencies]
 anyhow.workspace = true
 ash.workspace = true
 bytemuck.workspace = true
 env_logger.workspace = true
 log.workspace = true
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+serde.workspace = true
+serde_json.workspace = true
 
 [build-dependencies]
 naga = { version = "23", features = ["wgsl-in", "spv-out"] }
+sha2 = "0.10"

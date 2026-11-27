@@ -1,0 +1,55 @@
+#version 460
+// M3: sum reduction built on subgroupAdd, assuming 32-lane subgroups.
+//
+// The pipeline is created with requiredSubgroupSize = 32 and computeFullSubgroups, so
+// gl_SubgroupSize must be 32 on every vendor. Invocation 0 writes gl_SubgroupSize to
+// `stats[0]` so the host can assert that (AMD defaults to 64 without size control).
+//
+// Each thread accumulates a grid-stride slice of `src`, subgroupAdd folds 32 lanes, and the
+// first subgroup folds the per-subgroup partials. One partial per workgroup goes to `dst`.
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Workgroup size is a specialization constant: retune without recompiling SPIR-V.
+layout(constant_id = 0) const uint WG_SIZE = 256;
+layout(local_size_x_id = 0) in;
+
+const uint SUBGROUP = 32;
+
+layout(set = 0, binding = 0) readonly buffer Src { float src[]; };
+layout(set = 0, binding = 1) writeonly buffer Dst { float dst[]; };
+layout(set = 0, binding = 2) writeonly buffer Stats { uint stats[]; };
+
+layout(push_constant) uniform Push { uint n; };
+
+shared float partials[WG_SIZE / SUBGROUP];
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint stride = gl_NumWorkGroups.x * WG_SIZE;
+
+    float acc = 0.0;
+    for (uint i = gl_GlobalInvocationID.x; i < n; i += stride) {
+        acc += src[i];
+    }
+
+    acc = subgroupAdd(acc);
+    if (subgroupElect()) {
+        partials[gl_SubgroupID] = acc;
+    }
+    barrier();
+
+    if (gl_SubgroupID == 0) {
+        float p = lid < gl_NumSubgroups ? partials[lid] : 0.0;
+        p = subgroupAdd(p);
+        if (lid == 0) {
+            dst[gl_WorkGroupID.x] = p;
+        }
+    }
+
+    if (gl_GlobalInvocationID.x == 0) {
+        stats[0] = gl_SubgroupSize;
+        stats[1] = gl_NumSubgroups;
+    }
+}

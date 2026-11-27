@@ -1,0 +1,781 @@
+{
+  "schema_version": 1,
+  "device": {
+    "name": "AMD Radeon(TM) Graphics",
+    "slug": "amd-radeon-tm-graphics-1681",
+    "fingerprint": "1002:1681:0080014b",
+    "device_type": "INTEGRATED_GPU",
+    "vendor_id": "0x1002",
+    "device_id": "0x1681",
+    "api_version": "1.3.302",
+    "driver_version_raw": 8388939,
+    "driver_version": "2.0.331",
+    "driver_id": "AMD_PROPRIETARY",
+    "driver_name": "AMD proprietary driver",
+    "driver_info": "25.3.2 (AMD proprietary shader compiler)",
+    "conformance_version": "1.3.9.2",
+    "device_uuid": "00000000e50000000000000000000000"
+  },
+  "limits": {
+    "max_compute_shared_memory_size": 32768,
+    "max_compute_work_group_count": [
+      4294967295,
+      65535,
+      65535
+    ],
+    "max_compute_work_group_size": [
+      1024,
+      1024,
+      1024
+    ],
+    "max_compute_work_group_invocations": 1024,
+    "max_storage_buffer_range": 4294967295,
+    "max_memory_allocation_size": 2147483648,
+    "max_buffer_size": 2147483648,
+    "max_push_constants_size": 256,
+    "max_bound_descriptor_sets": 32,
+    "max_per_stage_descriptor_storage_buffers": 4294967295,
+    "min_storage_buffer_offset_alignment": 4,
+    "non_coherent_atom_size": 128,
+    "timestamp_period_ns": 10.0,
+    "timestamp_compute_and_graphics": true
+  },
+  "subgroup": {
+    "default_size": 64,
+    "min_size": 32,
+    "max_size": 64,
+    "required_size_stages": [
+      "COMPUTE"
+    ],
+    "max_compute_workgroup_subgroups": 4294967295,
+    "supported_stages": [
+      "VERTEX",
+      "TESSELLATION_CONTROL",
+      "TESSELLATION_EVALUATION",
+      "GEOMETRY",
+      "FRAGMENT",
+      "COMPUTE",
+      "RAYGEN_KHR",
+      "ANY_HIT_KHR",
+      "CLOSEST_HIT_KHR",
+      "MISS_KHR",
+      "INTERSECTION_KHR",
+      "CALLABLE_KHR"
+    ],
+    "supported_operations": [
+      "BASIC",
+      "VOTE",
+      "ARITHMETIC",
+      "BALLOT",
+      "SHUFFLE",
+      "SHUFFLE_RELATIVE",
+      "CLUSTERED",
+      "QUAD",
+      "ROTATE_KHR",
+      "ROTATE_CLUSTERED_KHR"
+    ],
+    "quad_operations_in_all_stages": true
+  },
+  "features": {
+    "shader_float16": true,
+    "shader_int8": true,
+    "shader_int16": true,
+    "shader_int64": true,
+    "shader_float64": true,
+    "storage_buffer_16bit_access": true,
+    "uniform_and_storage_buffer_16bit_access": true,
+    "storage_buffer_8bit_access": true,
+    "uniform_and_storage_buffer_8bit_access": true,
+    "subgroup_size_control": true,
+    "compute_full_subgroups": true,
+    "synchronization2": true,
+    "timeline_semaphore": true,
+    "buffer_device_address": true,
+    "vulkan_memory_model": true,
+    "maintenance4": true,
+    "shader_integer_dot_product": true,
+    "cooperative_matrix": true,
+    "memory_budget": true
+  },
+  "integer_dot_product": {
+    "int8_unsigned": true,
+    "int8_signed": true,
+    "int8_mixed": false,
+    "packed_4x8_unsigned": true,
+    "packed_4x8_signed": true,
+    "packed_4x8_mixed": false,
+    "packed_4x8_signed_accumulating_saturating": true
+  },
+  "cooperative_matrix": [
+    {
+      "m": 16,
+      "n": 16,
+      "k": 16,
+      "a_type": "FLOAT16",
+      "b_type": "FLOAT16",
+      "c_type": "FLOAT32",
+      "result_type": "FLOAT32",
+      "saturating_accumulation": false,
+      "scope": "SUBGROUP"
+    },
+    {
+      "m": 16,
+      "n": 16,
+      "k": 16,
+      "a_type": "FLOAT16",
+      "b_type": "FLOAT16",
+      "c_type": "FLOAT16",
+      "result_type": "FLOAT16",
+      "saturating_accumulation": false,
+      "scope": "SUBGROUP"
+    },
+    {
+      "m": 16,
+      "n": 16,
+      "k": 16,
+      "a_type": "UINT8",
+      "b_type": "UINT8",
+      "c_type": "SINT32",
+      "result_type": "SINT32",
+      "saturating_accumulation": false,
+      "scope": "SUBGROUP"
+    },
+    {
+      "m": 16,
+      "n": 16,
+      "k": 16,
+      "a_type": "SINT8",
+      "b_type": "SINT8",
+      "c_type": "SINT32",
+      "result_type": "SINT32",
+      "saturating_accumulation": false,
+      "scope": "SUBGROUP"
+    },
+    {
+      "m": 16,
+      "n": 16,
+      "k": 16,
+      "a_type": "UINT8",
+      "b_type": "SINT8",
+      "c_type": "SINT32",
+      "result_type": "SINT32",
+      "saturating_accumulation": false,
+      "scope": "SUBGROUP"
+    },
+    {
+      "m": 16,
+      "n": 16,
+      "k": 16,
+      "a_type": "SINT8",
+      "b_type": "UINT8",
+      "c_type": "SINT32",
+      "result_type": "SINT32",
+      "saturating_accumulation": false,
+      "scope": "SUBGROUP"
+    },
+    {
+      "m": 16,
+      "n": 16,
+      "k": 16,
+      "a_type": "UNKNOWN_1000142000",
+      "b_type": "UNKNOWN_1000142000",
+      "c_type": "SINT32",
+      "result_type": "SINT32",
+      "saturating_accumulation": false,
+      "scope": "SUBGROUP"
+    },
+    {
+      "m": 16,
+      "n": 16,
+      "k": 16,
+      "a_type": "UNKNOWN_1000142001",
+      "b_type": "UNKNOWN_1000142001",
+      "c_type": "SINT32",
+      "result_type": "SINT32",
+      "saturating_accumulation": false,
+      "scope": "SUBGROUP"
+    },
+    {
+      "m": 16,
+      "n": 16,
+      "k": 16,
+      "a_type": "UNKNOWN_1000567000",
+      "b_type": "UNKNOWN_1000567000",
+      "c_type": "FLOAT32",
+      "result_type": "FLOAT32",
+      "saturating_accumulation": false,
+      "scope": "SUBGROUP"
+    },
+    {
+      "m": 16,
+      "n": 16,
+      "k": 16,
+      "a_type": "UNKNOWN_1000567001",
+      "b_type": "UNKNOWN_1000567001",
+      "c_type": "FLOAT32",
+      "result_type": "FLOAT32",
+      "saturating_accumulation": false,
+      "scope": "SUBGROUP"
+    },
+    {
+      "m": 16,
+      "n": 16,
+      "k": 16,
+      "a_type": "UNKNOWN_1000567000",
+      "b_type": "UNKNOWN_1000567001",
+      "c_type": "FLOAT32",
+      "result_type": "FLOAT32",
+      "saturating_accumulation": false,
+      "scope": "SUBGROUP"
+    },
+    {
+      "m": 16,
+      "n": 16,
+      "k": 16,
+      "a_type": "UNKNOWN_1000567001",
+      "b_type": "UNKNOWN_1000567000",
+      "c_type": "FLOAT32",
+      "result_type": "FLOAT32",
+      "saturating_accumulation": false,
+      "scope": "SUBGROUP"
+    },
+    {
+      "m": 16,
+      "n": 16,
+      "k": 16,
+      "a_type": "UINT8",
+      "b_type": "UINT8",
+      "c_type": "SINT32",
+      "result_type": "SINT32",
+      "saturating_accumulation": true,
+      "scope": "SUBGROUP"
+    },
+    {
+      "m": 16,
+      "n": 16,
+      "k": 16,
+      "a_type": "SINT8",
+      "b_type": "SINT8",
+      "c_type": "SINT32",
+      "result_type": "SINT32",
+      "saturating_accumulation": true,
+      "scope": "SUBGROUP"
+    },
+    {
+      "m": 16,
+      "n": 16,
+      "k": 16,
+      "a_type": "UINT8",
+      "b_type": "SINT8",
+      "c_type": "SINT32",
+      "result_type": "SINT32",
+      "saturating_accumulation": true,
+      "scope": "SUBGROUP"
+    },
+    {
+      "m": 16,
+      "n": 16,
+      "k": 16,
+      "a_type": "SINT8",
+      "b_type": "UINT8",
+      "c_type": "SINT32",
+      "result_type": "SINT32",
+      "saturating_accumulation": true,
+      "scope": "SUBGROUP"
+    }
+  ],
+  "queue_families": [
+    {
+      "index": 0,
+      "flags": [
+        "GRAPHICS",
+        "COMPUTE",
+        "TRANSFER",
+        "SPARSE_BINDING"
+      ],
+      "queue_count": 1,
+      "timestamp_valid_bits": 64,
+      "dedicated_transfer": false,
+      "dedicated_compute": false
+    },
+    {
+      "index": 1,
+      "flags": [
+        "COMPUTE",
+        "TRANSFER",
+        "SPARSE_BINDING"
+      ],
+      "queue_count": 2,
+      "timestamp_valid_bits": 64,
+      "dedicated_transfer": false,
+      "dedicated_compute": true
+    },
+    {
+      "index": 2,
+      "flags": [
+        "TRANSFER",
+        "SPARSE_BINDING"
+      ],
+      "queue_count": 1,
+      "timestamp_valid_bits": 64,
+      "dedicated_transfer": true,
+      "dedicated_compute": false
+    },
+    {
+      "index": 3,
+      "flags": [],
+      "queue_count": 1,
+      "timestamp_valid_bits": 0,
+      "dedicated_transfer": false,
+      "dedicated_compute": false
+    },
+    {
+      "index": 4,
+      "flags": [
+        "VIDEO_DECODE_KHR"
+      ],
+      "queue_count": 1,
+      "timestamp_valid_bits": 0,
+      "dedicated_transfer": false,
+      "dedicated_compute": false
+    }
+  ],
+  "memory": {
+    "heaps": [
+      {
+        "index": 0,
+        "size_bytes": 8321499136,
+        "size_gib": 7.75,
+        "flags": [
+          "DEVICE_LOCAL",
+          "MULTI_INSTANCE"
+        ],
+        "budget_bytes": 7905424384,
+        "usage_bytes": 0
+      },
+      {
+        "index": 1,
+        "size_bytes": 12748062720,
+        "size_gib": 11.87,
+        "flags": [],
+        "budget_bytes": 12110659584,
+        "usage_bytes": 0
+      },
+      {
+        "index": 2,
+        "size_bytes": 268435456,
+        "size_gib": 0.25,
+        "flags": [
+          "DEVICE_LOCAL",
+          "MULTI_INSTANCE"
+        ],
+        "budget_bytes": 255013680,
+        "usage_bytes": 0
+      }
+    ],
+    "types": [
+      {
+        "index": 0,
+        "heap_index": 0,
+        "flags": [
+          "DEVICE_LOCAL"
+        ]
+      },
+      {
+        "index": 1,
+        "heap_index": 1,
+        "flags": [
+          "HOST_VISIBLE",
+          "HOST_COHERENT"
+        ]
+      },
+      {
+        "index": 2,
+        "heap_index": 2,
+        "flags": [
+          "DEVICE_LOCAL",
+          "HOST_VISIBLE",
+          "HOST_COHERENT"
+        ]
+      },
+      {
+        "index": 3,
+        "heap_index": 1,
+        "flags": [
+          "HOST_VISIBLE",
+          "HOST_COHERENT",
+          "HOST_CACHED"
+        ]
+      },
+      {
+        "index": 4,
+        "heap_index": 0,
+        "flags": [
+          "DEVICE_LOCAL",
+          "DEVICE_COHERENT_AMD",
+          "DEVICE_UNCACHED_AMD"
+        ]
+      },
+      {
+        "index": 5,
+        "heap_index": 1,
+        "flags": [
+          "HOST_VISIBLE",
+          "HOST_COHERENT",
+          "DEVICE_COHERENT_AMD",
+          "DEVICE_UNCACHED_AMD"
+        ]
+      },
+      {
+        "index": 6,
+        "heap_index": 2,
+        "flags": [
+          "DEVICE_LOCAL",
+          "HOST_VISIBLE",
+          "HOST_COHERENT",
+          "DEVICE_COHERENT_AMD",
+          "DEVICE_UNCACHED_AMD"
+        ]
+      },
+      {
+        "index": 7,
+        "heap_index": 1,
+        "flags": [
+          "HOST_VISIBLE",
+          "HOST_COHERENT",
+          "HOST_CACHED",
+          "DEVICE_COHERENT_AMD",
+          "DEVICE_UNCACHED_AMD"
+        ]
+      },
+      {
+        "index": 8,
+        "heap_index": 0,
+        "flags": [
+          "DEVICE_LOCAL"
+        ]
+      },
+      {
+        "index": 9,
+        "heap_index": 1,
+        "flags": [
+          "HOST_VISIBLE",
+          "HOST_COHERENT"
+        ]
+      },
+      {
+        "index": 10,
+        "heap_index": 2,
+        "flags": [
+          "DEVICE_LOCAL",
+          "HOST_VISIBLE",
+          "HOST_COHERENT"
+        ]
+      },
+      {
+        "index": 11,
+        "heap_index": 1,
+        "flags": [
+          "HOST_VISIBLE",
+          "HOST_COHERENT",
+          "HOST_CACHED"
+        ]
+      },
+      {
+        "index": 12,
+        "heap_index": 0,
+        "flags": [
+          "DEVICE_LOCAL",
+          "DEVICE_COHERENT_AMD",
+          "DEVICE_UNCACHED_AMD"
+        ]
+      },
+      {
+        "index": 13,
+        "heap_index": 1,
+        "flags": [
+          "HOST_VISIBLE",
+          "HOST_COHERENT",
+          "DEVICE_COHERENT_AMD",
+          "DEVICE_UNCACHED_AMD"
+        ]
+      },
+      {
+        "index": 14,
+        "heap_index": 2,
+        "flags": [
+          "DEVICE_LOCAL",
+          "HOST_VISIBLE",
+          "HOST_COHERENT",
+          "DEVICE_COHERENT_AMD",
+          "DEVICE_UNCACHED_AMD"
+        ]
+      },
+      {
+        "index": 15,
+        "heap_index": 1,
+        "flags": [
+          "HOST_VISIBLE",
+          "HOST_COHERENT",
+          "HOST_CACHED",
+          "DEVICE_COHERENT_AMD",
+          "DEVICE_UNCACHED_AMD"
+        ]
+      }
+    ],
+    "device_local_bytes": 8589934592,
+    "rebar": false,
+    "unified_memory": true
+  },
+  "checks": [
+    {
+      "name": "vulkan_1_3",
+      "ok": true,
+      "detail": "device apiVersion 1.3.302"
+    },
+    {
+      "name": "subgroup_32_in_range",
+      "ok": true,
+      "detail": "min=Some(32) max=Some(64) default=64"
+    },
+    {
+      "name": "required_subgroup_size_compute",
+      "ok": true,
+      "detail": "requiredSubgroupSizeStages=[\"COMPUTE\"]"
+    },
+    {
+      "name": "subgroup_size_control",
+      "ok": true,
+      "detail": "subgroupSizeControl=true computeFullSubgroups=true"
+    },
+    {
+      "name": "subgroup_ops_compute",
+      "ok": true,
+      "detail": "basic/arithmetic/ballot/shuffle in COMPUTE"
+    },
+    {
+      "name": "fp16_storage_and_math",
+      "ok": true,
+      "detail": "shaderFloat16=true storageBuffer16BitAccess=true"
+    },
+    {
+      "name": "int8_storage_and_math",
+      "ok": true,
+      "detail": "shaderInt8=true storageBuffer8BitAccess=true"
+    },
+    {
+      "name": "timestamps_on_compute_queue",
+      "ok": true,
+      "detail": "timestampPeriod=10 ns"
+    },
+    {
+      "name": "timeline_semaphore",
+      "ok": true,
+      "detail": "needed for M12 copy/compute overlap"
+    },
+    {
+      "name": "dedicated_transfer_queue",
+      "ok": true,
+      "detail": "M12 prefetch on copy engine"
+    },
+    {
+      "name": "memory_budget",
+      "ok": true,
+      "detail": "VK_EXT_memory_budget for M10"
+    },
+    {
+      "name": "discrete_vram",
+      "ok": false,
+      "detail": "integrated GPU: PCIe residency (M2b, M10-M13) not measurable here"
+    }
+  ],
+  "extensions": [
+    "VK_AMD_anti_lag",
+    "VK_AMD_buffer_marker",
+    "VK_AMD_device_coherent_memory",
+    "VK_AMD_display_native_hdr",
+    "VK_AMD_draw_indirect_count",
+    "VK_AMD_gcn_shader",
+    "VK_AMD_gpa_interface",
+    "VK_AMD_gpu_shader_half_float",
+    "VK_AMD_gpu_shader_int16",
+    "VK_AMD_memory_overallocation_behavior",
+    "VK_AMD_mixed_attachment_samples",
+    "VK_AMD_shader_ballot",
+    "VK_AMD_shader_core_properties",
+    "VK_AMD_shader_core_properties2",
+    "VK_AMD_shader_early_and_late_fragment_tests",
+    "VK_AMD_shader_explicit_vertex_parameter",
+    "VK_AMD_shader_fragment_mask",
+    "VK_AMD_shader_image_load_store_lod",
+    "VK_AMD_shader_info",
+    "VK_AMD_shader_trinary_minmax",
+    "VK_AMD_texture_gather_bias_lod",
+    "VK_EXT_4444_formats",
+    "VK_EXT_attachment_feedback_loop_layout",
+    "VK_EXT_border_color_swizzle",
+    "VK_EXT_calibrated_timestamps",
+    "VK_EXT_color_write_enable",
+    "VK_EXT_conditional_rendering",
+    "VK_EXT_conservative_rasterization",
+    "VK_EXT_custom_border_color",
+    "VK_EXT_depth_clamp_control",
+    "VK_EXT_depth_clamp_zero_one",
+    "VK_EXT_depth_clip_control",
+    "VK_EXT_depth_clip_enable",
+    "VK_EXT_depth_range_unrestricted",
+    "VK_EXT_descriptor_buffer",
+    "VK_EXT_descriptor_indexing",
+    "VK_EXT_device_address_binding_report",
+    "VK_EXT_device_fault",
+    "VK_EXT_dynamic_rendering_unused_attachments",
+    "VK_EXT_extended_dynamic_state",
+    "VK_EXT_extended_dynamic_state2",
+    "VK_EXT_extended_dynamic_state3",
+    "VK_EXT_external_memory_host",
+    "VK_EXT_fragment_shader_interlock",
+    "VK_EXT_frame_boundary",
+    "VK_EXT_full_screen_exclusive",
+    "VK_EXT_global_priority",
+    "VK_EXT_global_priority_query",
+    "VK_EXT_graphics_pipeline_library",
+    "VK_EXT_hdr_metadata",
+    "VK_EXT_host_query_reset",
+    "VK_EXT_image_robustness",
+    "VK_EXT_image_sliced_view_of_3d",
+    "VK_EXT_image_view_min_lod",
+    "VK_EXT_index_type_uint8",
+    "VK_EXT_inline_uniform_block",
+    "VK_EXT_line_rasterization",
+    "VK_EXT_load_store_op_none",
+    "VK_EXT_memory_budget",
+    "VK_EXT_memory_priority",
+    "VK_EXT_mutable_descriptor_type",
+    "VK_EXT_nested_command_buffer",
+    "VK_EXT_non_seamless_cube_map",
+    "VK_EXT_pageable_device_local_memory",
+    "VK_EXT_pipeline_creation_cache_control",
+    "VK_EXT_pipeline_creation_feedback",
+    "VK_EXT_pipeline_library_group_handles",
+    "VK_EXT_post_depth_coverage",
+    "VK_EXT_primitive_topology_list_restart",
+    "VK_EXT_private_data",
+    "VK_EXT_provoking_vertex",
+    "VK_EXT_queue_family_foreign",
+    "VK_EXT_robustness2",
+    "VK_EXT_sample_locations",
+    "VK_EXT_sampler_filter_minmax",
+    "VK_EXT_scalar_block_layout",
+    "VK_EXT_separate_stencil_usage",
+    "VK_EXT_shader_atomic_float",
+    "VK_EXT_shader_atomic_float2",
+    "VK_EXT_shader_demote_to_helper_invocation",
+    "VK_EXT_shader_image_atomic_int64",
+    "VK_EXT_shader_module_identifier",
+    "VK_EXT_shader_object",
+    "VK_EXT_shader_stencil_export",
+    "VK_EXT_shader_subgroup_ballot",
+    "VK_EXT_shader_subgroup_vote",
+    "VK_EXT_shader_viewport_index_layer",
+    "VK_EXT_subgroup_size_control",
+    "VK_EXT_texel_buffer_alignment",
+    "VK_EXT_tooling_info",
+    "VK_EXT_transform_feedback",
+    "VK_EXT_vertex_attribute_divisor",
+    "VK_EXT_vertex_input_dynamic_state",
+    "VK_EXT_ycbcr_image_arrays",
+    "VK_GOOGLE_decorate_string",
+    "VK_GOOGLE_hlsl_functionality1",
+    "VK_GOOGLE_user_type",
+    "VK_KHR_16bit_storage",
+    "VK_KHR_8bit_storage",
+    "VK_KHR_acceleration_structure",
+    "VK_KHR_bind_memory2",
+    "VK_KHR_buffer_device_address",
+    "VK_KHR_calibrated_timestamps",
+    "VK_KHR_compute_shader_derivatives",
+    "VK_KHR_cooperative_matrix",
+    "VK_KHR_copy_commands2",
+    "VK_KHR_create_renderpass2",
+    "VK_KHR_dedicated_allocation",
+    "VK_KHR_deferred_host_operations",
+    "VK_KHR_depth_stencil_resolve",
+    "VK_KHR_descriptor_update_template",
+    "VK_KHR_device_group",
+    "VK_KHR_draw_indirect_count",
+    "VK_KHR_driver_properties",
+    "VK_KHR_dynamic_rendering",
+    "VK_KHR_dynamic_rendering_local_read",
+    "VK_KHR_external_fence",
+    "VK_KHR_external_fence_win32",
+    "VK_KHR_external_memory",
+    "VK_KHR_external_memory_win32",
+    "VK_KHR_external_semaphore",
+    "VK_KHR_external_semaphore_win32",
+    "VK_KHR_format_feature_flags2",
+    "VK_KHR_fragment_shader_barycentric",
+    "VK_KHR_fragment_shading_rate",
+    "VK_KHR_get_memory_requirements2",
+    "VK_KHR_global_priority",
+    "VK_KHR_image_format_list",
+    "VK_KHR_imageless_framebuffer",
+    "VK_KHR_index_type_uint8",
+    "VK_KHR_line_rasterization",
+    "VK_KHR_load_store_op_none",
+    "VK_KHR_maintenance1",
+    "VK_KHR_maintenance2",
+    "VK_KHR_maintenance3",
+    "VK_KHR_maintenance4",
+    "VK_KHR_maintenance5",
+    "VK_KHR_maintenance6",
+    "VK_KHR_maintenance7",
+    "VK_KHR_map_memory2",
+    "VK_KHR_multiview",
+    "VK_KHR_pipeline_binary",
+    "VK_KHR_pipeline_executable_properties",
+    "VK_KHR_pipeline_library",
+    "VK_KHR_push_descriptor",
+    "VK_KHR_ray_query",
+    "VK_KHR_ray_tracing_maintenance1",
+    "VK_KHR_ray_tracing_pipeline",
+    "VK_KHR_ray_tracing_position_fetch",
+    "VK_KHR_relaxed_block_layout",
+    "VK_KHR_sampler_mirror_clamp_to_edge",
+    "VK_KHR_sampler_ycbcr_conversion",
+    "VK_KHR_separate_depth_stencil_layouts",
+    "VK_KHR_shader_atomic_int64",
+    "VK_KHR_shader_clock",
+    "VK_KHR_shader_draw_parameters",
+    "VK_KHR_shader_expect_assume",
+    "VK_KHR_shader_float16_int8",
+    "VK_KHR_shader_float_controls",
+    "VK_KHR_shader_float_controls2",
+    "VK_KHR_shader_integer_dot_product",
+    "VK_KHR_shader_maximal_reconvergence",
+    "VK_KHR_shader_non_semantic_info",
+    "VK_KHR_shader_quad_control",
+    "VK_KHR_shader_subgroup_extended_types",
+    "VK_KHR_shader_subgroup_rotate",
+    "VK_KHR_shader_subgroup_uniform_control_flow",
+    "VK_KHR_shader_terminate_invocation",
+    "VK_KHR_spirv_1_4",
+    "VK_KHR_storage_buffer_storage_class",
+    "VK_KHR_swapchain",
+    "VK_KHR_swapchain_mutable_format",
+    "VK_KHR_synchronization2",
+    "VK_KHR_timeline_semaphore",
+    "VK_KHR_uniform_buffer_standard_layout",
+    "VK_KHR_variable_pointers",
+    "VK_KHR_vertex_attribute_divisor",
+    "VK_KHR_video_decode_av1",
+    "VK_KHR_video_decode_h264",
+    "VK_KHR_video_decode_h265",
+    "VK_KHR_video_decode_queue",
+    "VK_KHR_video_queue",
+    "VK_KHR_vulkan_memory_model",
+    "VK_KHR_win32_keyed_mutex",
+    "VK_KHR_workgroup_memory_explicit_layout",
+    "VK_KHR_zero_initialize_workgroup_memory",
+    "VK_VALVE_mutable_descriptor_type"
+  ]
+}
