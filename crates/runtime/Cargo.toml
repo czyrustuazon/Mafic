@@ -15,6 +15,10 @@ path = "src/bin/dossier.rs"
 name = "vulkan-llm-reduce"
 path = "src/bin/reduce.rs"
 
+[[bin]]
+name = "vulkan-llm-pcie"
+path = "src/bin/pcie.rs"
+
 [dependencies]
 anyhow.workspace = true
 ash.workspace = true

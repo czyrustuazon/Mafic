@@ -14,10 +14,20 @@ pub struct DeviceContext {
     pub compute_queue_family: u32,
     /// Valid timestamp bits on `compute_queue_family` (0 = no timestamps).
     pub timestamp_valid_bits: u32,
+    /// Queue on a dedicated transfer family (TRANSFER without GRAPHICS/COMPUTE, i.e. the
+    /// copy engine), when the device has one. M2b bandwidth probe now, M12 prefetch later.
+    pub transfer: Option<TransferQueue>,
     pub properties: vk::PhysicalDeviceProperties,
     pub summary: PhysicalDeviceSummary,
     /// Present when `VULKAN_LLM_VALIDATION=1` and the validation layer is installed.
     debug_messenger: Option<DebugMessenger>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TransferQueue {
+    pub queue: vk::Queue,
+    pub family: u32,
+    pub timestamp_valid_bits: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -93,10 +103,28 @@ impl DeviceContext {
             unsafe { instance.get_physical_device_properties(physical_device.handle) };
         require_vulkan_13(&instance, physical_device.handle, &properties)?;
 
+        let transfer_family = physical_device
+            .queue_families
+            .iter()
+            .position(|qf| {
+                qf.queue_flags.contains(vk::QueueFlags::TRANSFER)
+                    && !qf
+                        .queue_flags
+                        .intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+            })
+            .map(|i| i as u32);
+
         let queue_priorities = [1.0f32];
-        let queue_info = vk::DeviceQueueCreateInfo::default()
+        let mut queue_infos = vec![vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
-            .queue_priorities(&queue_priorities);
+            .queue_priorities(&queue_priorities)];
+        if let Some(family) = transfer_family {
+            queue_infos.push(
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(family)
+                    .queue_priorities(&queue_priorities),
+            );
+        }
 
         // M3: subgroup-32 pipelines (requiredSubgroupSize), vkCmdWriteTimestamp2, and
         // maintenance4 because glslc's vulkan1.3 target emits LocalSizeId for
@@ -106,14 +134,18 @@ impl DeviceContext {
             .compute_full_subgroups(true)
             .synchronization2(true)
             .maintenance4(true);
+        // hostQueryReset: transfer-only queues can't record vkCmdResetQueryPool, so timed
+        // copies on the copy engine reset their timestamp queries from the host.
+        let mut features12 = vk::PhysicalDeviceVulkan12Features::default().host_query_reset(true);
 
         let device = unsafe {
             instance
                 .create_device(
                     physical_device.handle,
                     &vk::DeviceCreateInfo::default()
-                        .queue_create_infos(&[queue_info])
-                        .push_next(&mut features13),
+                        .queue_create_infos(&queue_infos)
+                        .push_next(&mut features13)
+                        .push_next(&mut features12),
                     None,
                 )
                 .context("create logical device")?
@@ -122,6 +154,12 @@ impl DeviceContext {
         let compute_queue = unsafe { device.get_device_queue(queue_family, 0) };
         let timestamp_valid_bits =
             physical_device.queue_families[queue_family as usize].timestamp_valid_bits;
+        let transfer = transfer_family.map(|family| TransferQueue {
+            queue: unsafe { device.get_device_queue(family, 0) },
+            family,
+            timestamp_valid_bits: physical_device.queue_families[family as usize]
+                .timestamp_valid_bits,
+        });
 
         let summary = query_summary(&instance, physical_device.handle, &properties)?;
 
@@ -133,6 +171,7 @@ impl DeviceContext {
             compute_queue,
             compute_queue_family: queue_family,
             timestamp_valid_bits,
+            transfer,
             properties,
             summary,
             debug_messenger,
@@ -283,13 +322,17 @@ fn require_vulkan_13(
         );
     }
     let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
-    let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f13);
+    let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+    let mut f2 = vk::PhysicalDeviceFeatures2::default()
+        .push_next(&mut f13)
+        .push_next(&mut f12);
     unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
     let missing: Vec<&str> = [
         ("subgroupSizeControl", f13.subgroup_size_control),
         ("computeFullSubgroups", f13.compute_full_subgroups),
         ("synchronization2", f13.synchronization2),
         ("maintenance4", f13.maintenance4),
+        ("hostQueryReset", f12.host_query_reset),
     ]
     .into_iter()
     .filter(|(_, v)| *v != vk::TRUE)

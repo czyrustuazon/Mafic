@@ -1,7 +1,33 @@
 # Handoff — next session
 
 **Date scaffolded:** 2026-11-20  
-**Milestone status (2026-11-27):** **M0/M1a, M2, M3 closed on the Radeon 680M iGPU dev box** (see [Machines](#machines)). Still to do on the RTX 4090 box: re-run `dossier` + `reduce` there, then **M2b** (needs a discrete GPU). **M2b is the gate before M4.**
+**Milestone status (2026-11-27):** **M0/M1a, M2, M3 closed on the Radeon 680M iGPU and re-verified on the RTX 4090.** **M2b in progress on the 4090:** PCIe probe done; llama.cpp baseline + napkin model still to do. **M2b is the gate before M4.**
+
+## ▶ Resume here (paused 2026-11-27)
+
+Paused mid-M2b so the 4090 was free for the Dr Light tests. **Once the Dr Light tests are done**, pick up at step 1 below. Nothing from the session was left running.
+
+1. **llama.cpp baseline on Qwen3-Coder-30B-A3B** (the step that was interrupted; no results recorded). Model: `C:\Users\Zepse\Documents\Blossom\Brains\models\coding\Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf` (17.3 GB, MoE). The only local llama.cpp is a **CUDA** build in `C:\Users\Zepse\Documents\Blossom\Brains\runtime\` (counts as the optional CUDA baseline). Planned command:
+   ```bash
+   llama-bench.exe -m <model> -ngl 99 -ncmoe 0,14,48 -p 512 -n 128 -r 2 -o md
+   ```
+   `-ncmoe 0` = fully on GPU (fits in 24 GB), `14` ≈ 16 GB VRAM cap, `48` = all experts on CPU. Then `llama-batched-bench` for batch 8–32 decode. M2b still needs a **Vulkan** llama.cpp build for the like-for-like baseline (get one, e.g. the official release zip).
+2. Add RESULTS rows: the 4090 `reduce` + PCIe numbers below, plus the llama.cpp runs.
+3. **Plan change you asked for: tests use Qwen 30B.** Not written into PLAN yet. Proposal: Qwen3-30B-A3B (`qwen3moe` arch, Q4_K_M) becomes the M8/M9 end-to-end test model and the M13 wedge model, replacing Llama-3 8B. Qwen3-8B Q4_K_M (dense `qwen3`, same tokenizer + attention, also on disk under `models\conversational\`) is the fast bring-up model. That pulls MoE ops (router top-k, expert-gather GEMV) and QK-norm into M6, and swaps the tokenizer to the Qwen2 BPE pre-tokenizer. The 17.3 GB file won't fit the 680M's ~12 GB host-visible heap, so the 680M uses Qwen3-8B.
+4. Napkin model (PCIe ~23.5 GB/s vs CPU-expert offload) → **lock the M13 scenario** in PLAN.
+
+### 4090 numbers from this session (not yet in RESULTS)
+
+- `vulkan-llm-dossier` → [profiles/device/nvidia-geforce-rtx-4090-2684.json](../profiles/device/nvidia-geforce-rtx-4090-2684.json): driver 610.60, API 1.4.341, subgroup 32..=32, ReBAR, 23.6 GiB VRAM, dedicated transfer families. All 13 checks pass.
+- `vulkan-llm-reduce` (validation on, 0 issues): sums match, sg=32 pinned. Only 7–24 GB/s because `HostBuffer` lives in system RAM, so the GPU reads over PCIe (wg 1024 ≈ 24 GB/s ≈ the PCIe link).
+- **New `vulkan-llm-pcie`** (`cargo run --release -p vulkan-llm-runtime --bin vulkan-llm-pcie -- [--mib N] [--runs K]`), 256 MiB, validation-clean, round-trip verified:
+
+  | Queue | H2D | D2H |
+  |-------|-----|-----|
+  | dedicated transfer (family 1) | 23.5 GB/s | 25.8 GB/s |
+  | compute/graphics (family 0) | 8.1 GB/s | 6.1 GB/s |
+
+  **The copy engine is ~3× faster than copies on the compute queue**, so M12 prefetch must use the transfer queue. At 1 GiB, D2H drops to ~15 GB/s (not investigated).
 
 > Plan reviewed 2026-11-20. See [PLAN.md § Plan review](PLAN.md#plan-review--2026-11-20) for what changed and why.
 
@@ -50,7 +76,7 @@ Run: `cargo run -p vulkan-llm-runtime --bin vulkan-llm-dossier` → `profiles/de
 
 Not measurable on the 680M: an iGPU has no PCIe link or separate VRAM.
 
-- [ ] Pinned H2D/D2H bandwidth probe (256 MB copies on the transfer queue) → RESULTS.
+- [x] Pinned H2D/D2H bandwidth probe (256 MB copies on the transfer queue): `vulkan-llm-pcie`, numbers in [Resume here](#-resume-here-paused-2026-11-27); RESULTS row still to add.
 - [ ] llama.cpp Vulkan on the 4090 with a model larger than the cap: best `-ngl` (and `-ot` for an MoE) at batch 1, batch 8–32, and prefill → RESULTS.
 - [ ] Napkin model (see [memory-orchestration.md](workstreams/memory-orchestration.md#napkin-math-do-this-before-building-m11-per-m2b)) → **pick the M13 scenario** and record it in PLAN.
 
@@ -84,7 +110,7 @@ Do **not** start GGUF or paging until **M4b** (loader reads autotune DB) works.
 
 ```text
 DONE         → M1 smoke, M1a validation, M2 dossier, M3 subgroup reduce + timers (680M)
-YOU ARE HERE → re-run M2/M3 on the 4090, then M2b wedge feasibility (4090 only)
+YOU ARE HERE → M2b wedge feasibility on the 4090 (PCIe probe done; llama.cpp baseline next)
 Next gate    → M4 GEMM/GEMV → M4a tune CLI
 Critical     → M4b profile loader → M6–M9 decode → M10–M12 residency → M13 VRAM wedge
 ```
@@ -95,7 +121,7 @@ Full checklist: [PLAN.md](PLAN.md#milestone-checklist)
 
 - **Allocation:** raw `vkAllocateMemory` in smoke; introduce `gpu-allocator` at M4+ (final allocator decision at M10).
 - **Timestamps:** M1 only has wall clock; timestamp queries land in **M3** (autotune at M4a depends on them).
-- **Device setup:** no features/extensions enabled, single queue on the first compute family. M3 enables subgroup size control; M12 needs a second queue on the dedicated transfer family.
+- **Device setup:** one queue on the first compute family plus one on the first dedicated transfer family (`DeviceContext::transfer`, M2b). Requires Vulkan 1.3 features + `hostQueryReset`. M12 still needs timeline semaphores and queue-ownership transfers (the M2b probe uses CONCURRENT buffers).
 - **Smoke resource cleanup:** `harness.rs` (M1 smoke) still hand-rolls Vulkan objects and leaks them on early-return errors. New code uses the RAII types in `compute.rs`; port the smoke when touched.
 - **Host-visible buffers only:** `HostBuffer` is host-visible/coherent. Fine on the iGPU; discrete-GPU kernels need device-local + staging (M4+).
 - **Dossier needs Vulkan 1.3:** it goes through `DeviceContext::bootstrap`, which now refuses pre-1.3 devices. Split instance/device setup if you ever need to dossier an old GPU.
@@ -144,6 +170,7 @@ Solo standalone runtime: **autotuned Vulkan LLM inference** with **PCIe residenc
 
 **At the 4090 desktop:**
 
-1. `git pull`; run `vulkan-llm-dossier` and commit `profiles/device/nvidia-...json`. Note the subgroup range and driver version here.
-2. `VULKAN_LLM_VALIDATION=1` run of `vulkan-llm-reduce` and `cargo test -p vulkan-llm-runtime`; add a RESULTS row.
-3. M2b: pinned H2D/D2H bandwidth probe + llama.cpp partial-offload baseline, then lock the M13 scenario in PLAN.
+1. ~~Dossier, validated reduce + tests, PCIe probe~~ ✓ (2026-11-27).
+2. After the Dr Light tests: follow [Resume here](#-resume-here-paused-2026-11-27) (llama.cpp Qwen3-Coder-30B baseline → RESULTS → Qwen 30B plan change → lock M13).
+
+Note: `git fetch` over SSH failed from this box on 2026-11-27 (access rights), so push from somewhere that has the key.
