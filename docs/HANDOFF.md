@@ -12,7 +12,7 @@ Paused mid-M2b so the 4090 was free for the Dr Light tests. **Once the Dr Light 
    llama-bench.exe -m <model> -ngl 99 -ncmoe 0,14,48 -p 512 -n 128 -r 2 -o md
    ```
    `-ncmoe 0` = fully on GPU (fits in 24 GB), `14` ≈ 16 GB VRAM cap, `48` = all experts on CPU. Then `llama-batched-bench` for batch 8–32 decode. M2b still needs a **Vulkan** llama.cpp build for the like-for-like baseline (get one, e.g. the official release zip).
-2. Add RESULTS rows: the 4090 `reduce` + PCIe numbers below, plus the llama.cpp runs.
+2. ~~RESULTS rows for the 4090 `reduce` + PCIe numbers~~ ✓ (2026-11-28). Still add rows for the llama.cpp runs.
 3. ~~Plan change: tests use Qwen 30B~~ ✓ applied to PLAN (2026-11-27): see [PLAN § Test models](PLAN.md#test-models). Qwen3-30B-A3B is the M2b/M9/M13 model, dense Qwen3-8B is for bring-up and the 680M, and M6 gains QK-norm + MoE ops. M4 GEMV tests should use the Qwen3 shapes listed there.
 4. Napkin model (PCIe ~23.5 GB/s vs CPU-expert offload) → **lock the M13 scenario** in PLAN.
 
