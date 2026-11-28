@@ -2,7 +2,7 @@
 //! shape, keep the fastest config that matches the CPU, and persist it to the per-device
 //! profile DB. Protocol: docs/strategy/autotuning.md.
 
-pub mod db;
+pub use vulkan_llm_kernels::profile_db as db;
 pub mod grid;
 
 use anyhow::{ensure, Result};
@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use vulkan_llm_kernels::qbench::QGemvProblem;
+use vulkan_llm_kernels::quant::QType;
 use vulkan_llm_kernels::shapes::WeightShape;
 use vulkan_llm_kernels::{
     Check, GemmConfig, GemmProblem, GemvConfig, GemvProblem, MatmulRun, Timing, WeightType,
@@ -19,23 +21,7 @@ use vulkan_llm_runtime::{DeviceContext, Submitter, SUBGROUP_SIZE};
 use db::{Entry, Shape};
 use grid::Grid;
 
-pub fn gemv_params(c: &GemvConfig) -> BTreeMap<String, u32> {
-    BTreeMap::from([("wg_size".into(), c.wg_size), ("rows".into(), c.rows)])
-}
-
-pub fn gemm_params(c: &GemmConfig) -> BTreeMap<String, u32> {
-    BTreeMap::from([
-        ("bm".into(), c.bm),
-        ("bn".into(), c.bn),
-        ("bk".into(), c.bk),
-        ("tm".into(), c.tm),
-        ("tn".into(), c.tn),
-    ])
-}
-
-pub fn dtype_label(wtype: WeightType) -> String {
-    format!("{}w_f32acc", wtype.label())
-}
+pub use vulkan_llm_kernels::profile::{dtype_label, gemm_params, gemv_params};
 
 /// Result of sweeping one (kernel, dtype, shape).
 pub struct Outcome {
@@ -95,7 +81,7 @@ fn now_unix() -> u64 {
 fn entry(
     ctx: &DeviceContext,
     kernel: &str,
-    wtype: WeightType,
+    dtype: String,
     subgroup_size: Option<u32>,
     shape: Shape,
     tensor: &str,
@@ -110,7 +96,7 @@ fn entry(
     Entry {
         kernel_id: kernel.into(),
         variant: "scalar".into(),
-        dtype: dtype_label(wtype),
+        dtype,
         subgroup_size,
         shape,
         shape_bucket: shape.bucket(),
@@ -145,7 +131,7 @@ pub fn tune_gemv(
     let entry = entry(
         ctx,
         "gemv",
-        wtype,
+        dtype_label(wtype),
         Some(SUBGROUP_SIZE),
         Shape { m: 1, n: shape.n, k: shape.k },
         shape.name,
@@ -176,12 +162,44 @@ pub fn tune_gemm(
     let entry = entry(
         ctx,
         "gemm",
-        wtype,
+        dtype_label(wtype),
         None,
         Shape { m, n: shape.n, k: shape.k },
         shape.name,
         gemm_params(&cfg),
         gemm_params(&configs[0]),
+        &best,
+        &default,
+        configs.len(),
+        failed,
+        settings,
+    );
+    Ok(Outcome { entry, best, default })
+}
+
+/// M6a: sweep the quantized/batched GEMV (`gemv_q_<type>`) for one weight shape.
+pub fn tune_gemv_q(
+    ctx: &DeviceContext,
+    submitter: &Submitter,
+    name: &str,
+    q: QType,
+    n: u32,
+    k: u32,
+    configs: &[GemvConfig],
+    settings: SweepSettings,
+) -> Result<Outcome> {
+    let problem = QGemvProblem::new(ctx, submitter, q, n, k)?;
+    let (default, (cfg, best), failed) =
+        sweep(configs, |c| problem.run(ctx, submitter, c, settings.timing))?;
+    let entry = entry(
+        ctx,
+        "gemv_q",
+        q.label().to_string(),
+        Some(SUBGROUP_SIZE),
+        Shape { m: 1, n, k },
+        name,
+        gemv_params(&cfg),
+        gemv_params(&configs[0]),
         &best,
         &default,
         configs.len(),

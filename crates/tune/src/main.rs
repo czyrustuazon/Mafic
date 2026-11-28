@@ -1,6 +1,6 @@
 //! M4a autotune CLI.
 //!
-//! `vulkan-llm-tune [--kernel gemv|gemm|all] [--grid small|full] [--wtype f16|f32|all]
+//! `vulkan-llm-tune [--kernel gemv|gemm|gemv_q|all] [--grid small|full] [--wtype f16|f32|all]
 //!   [--m 512] [--shapes <substring>] [--skip-lm-head] [--warmup N] [--runs N]
 //!   [--out <path>] [--dry-run]`
 //!
@@ -11,12 +11,12 @@ use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use vulkan_llm_kernels::shapes::{PREFILL_M, QWEN3_30B_A3B};
+use vulkan_llm_kernels::shapes::{PREFILL_M, QUANT_GEMV_SHAPES, QWEN3_30B_A3B};
 use vulkan_llm_kernels::{Timing, WeightType};
 use vulkan_llm_runtime::{validation_issue_count, DeviceContext, Submitter};
 use vulkan_llm_tune::db::{DeviceInfo, ProfileDb};
 use vulkan_llm_tune::grid::{gemm_grid, gemv_grid, Grid, Limits};
-use vulkan_llm_tune::{tune_gemm, tune_gemv, Outcome, SweepSettings};
+use vulkan_llm_tune::{tune_gemm, tune_gemv, tune_gemv_q, Outcome, SweepSettings};
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -39,7 +39,8 @@ fn main() -> Result<()> {
                 kernels = match value()?.as_str() {
                     "gemv" => vec!["gemv"],
                     "gemm" => vec!["gemm"],
-                    "all" => vec!["gemv", "gemm"],
+                    "gemv_q" => vec!["gemv_q"],
+                    "all" => vec!["gemv", "gemm", "gemv_q"],
                     other => bail!("unknown kernel {other:?}"),
                 }
             }
@@ -64,7 +65,7 @@ fn main() -> Result<()> {
             "--dry-run" => dry_run = true,
             "-h" | "--help" => {
                 println!(
-                    "usage: vulkan-llm-tune [--kernel gemv|gemm|all] [--grid small|full] \
+                    "usage: vulkan-llm-tune [--kernel gemv|gemm|gemv_q|all] [--grid small|full] \
                      [--wtype f16|f32|all] [--m M] [--shapes <substr>] [--skip-lm-head] \
                      [--warmup N] [--runs N] [--out <path>] [--dry-run]"
                 );
@@ -123,7 +124,38 @@ fn main() -> Result<()> {
         "  {:<4} {:<3} {:<22} {:>5} {:>7} {:>5}  {:>11} {:>11} {:>7}  {:<16} {:>6}",
         "kern", "w", "tensor", "M", "N", "K", "default µs", "best µs", "speedup", "best config", "failed"
     );
-    for &kernel in &kernels {
+    if kernels.contains(&"gemv_q") {
+        for &(name, q, n, k) in QUANT_GEMV_SHAPES {
+            if shape_filter.as_ref().is_some_and(|f| !name.contains(f.as_str()))
+                || (skip_lm_head && n > 100_000)
+            {
+                continue;
+            }
+            let settings = SweepSettings { grid, timing };
+            let t0 = Instant::now();
+            let outcome = tune_gemv_q(&ctx, &submitter, name, q, n, k, &gemv_configs, settings)?;
+            let e = &outcome.entry;
+            println!(
+                "  {:<6} {:<3} {:<22} {:>5} {:>7} {:>5}  {:>11.1} {:>11.1} {:>6.2}x  {:<16} {:>6}  ({:.0}s; {:.0} GB/s)",
+                "gemv_q",
+                q.label(),
+                name,
+                1,
+                n,
+                k,
+                outcome.default.median_ns / 1e3,
+                outcome.best.median_ns / 1e3,
+                e.speedup_vs_default,
+                outcome.best.config,
+                e.configs_failed,
+                t0.elapsed().as_secs_f64(),
+                outcome.best.gbps()
+            );
+            db.upsert(outcome.entry);
+            db.save(&path)?;
+        }
+    }
+    for &kernel in kernels.iter().filter(|k| **k != "gemv_q") {
         for &wtype in &wtypes {
             for shape in &shapes {
                 let settings = SweepSettings { grid, timing };

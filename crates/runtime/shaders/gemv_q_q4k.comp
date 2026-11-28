@@ -1,0 +1,5 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// gemv_q for q4k weights; body in gemv_q.glsl.
+#define QTYPE 12
+#include "gemv_q.glsl"

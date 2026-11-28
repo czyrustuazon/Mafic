@@ -1,3 +1,8 @@
-//! Static inference graph executor (M7). Stub.
+//! Model graph + executor (M7): Qwen3 / Qwen3-MoE weights on the device and a session
+//! that records one command buffer per forward call.
 
-pub const GRAPH_STUB: &str = "vulkan-llm-graph";
+pub mod model;
+pub mod session;
+
+pub use model::{Arch, Model, ModelConfig};
+pub use session::{argmax, Session, SessionConfig};

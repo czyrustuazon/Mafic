@@ -3,5 +3,15 @@ name = "vulkan-llm-graph"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "vulkan-llm-run"
+path = "src/bin/run.rs"
+
 [dependencies]
 anyhow.workspace = true
+bytemuck.workspace = true
+env_logger.workspace = true
+log.workspace = true
+vulkan-llm-gguf = { path = "../gguf" }
+vulkan-llm-kernels = { path = "../kernels" }
+vulkan-llm-runtime = { path = "../runtime" }

@@ -1,0 +1,85 @@
+#version 460
+// M6: MoE router for one token per workgroup (Qwen3-MoE): probabilities = softmax(logits)
+// over n_expert, keep the top k (ties → lower index), renormalize the kept weights to sum
+// to 1 when `norm` != 0. Writes ids[t*k + s] and weights[t*k + s], s in rank order.
+// Requires n_expert ≤ WG_SIZE (one expert per thread).
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(constant_id = 0) const uint WG_SIZE = 128;
+layout(local_size_x_id = 0) in;
+
+layout(set = 0, binding = 0) readonly buffer L { float logits[]; };
+layout(set = 0, binding = 1) writeonly buffer Ids { uint ids[]; };
+layout(set = 0, binding = 2) writeonly buffer Wts { float wts[]; };
+
+layout(push_constant) uniform Push { uint n_expert; uint k; uint norm; };
+
+shared float red_v[32];
+shared uint red_i[32];
+shared float chosen_w[64];
+shared uint chosen_i[64];
+
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    const uint e = gl_LocalInvocationID.x;
+    const bool live = e < n_expert;
+    const float logit = live ? logits[t * n_expert + e] : -3.402823e38;
+
+    // Softmax (max, sum) across the workgroup.
+    float m = subgroupMax(logit);
+    if (subgroupElect()) red_v[gl_SubgroupID] = m;
+    barrier();
+    m = red_v[0];
+    for (uint s = 1; s < gl_NumSubgroups; ++s) m = max(m, red_v[s]);
+    barrier();
+    const float p = live ? exp(logit - m) : 0.0;
+    float sum = subgroupAdd(p);
+    if (subgroupElect()) red_v[gl_SubgroupID] = sum;
+    barrier();
+    sum = 0.0;
+    for (uint s = 0; s < gl_NumSubgroups; ++s) sum += red_v[s];
+    barrier();
+    const float prob = p / sum;
+
+    // k rounds of arg-max; the winner drops out.
+    bool taken = !live;
+    for (uint r = 0; r < k; ++r) {
+        const float cand = taken ? -1.0 : prob;
+        // Lexicographic (max prob, min index) within the subgroup.
+        const float best = subgroupMax(cand);
+        const uint idx = subgroupMin(cand == best ? e : 0xFFFFFFFFu);
+        if (subgroupElect()) {
+            red_v[gl_SubgroupID] = best;
+            red_i[gl_SubgroupID] = idx;
+        }
+        barrier();
+        if (e == 0u) {
+            float bv = red_v[0];
+            uint bi = red_i[0];
+            for (uint s = 1; s < gl_NumSubgroups; ++s) {
+                if (red_v[s] > bv || (red_v[s] == bv && red_i[s] < bi)) {
+                    bv = red_v[s];
+                    bi = red_i[s];
+                }
+            }
+            chosen_w[r] = bv;
+            chosen_i[r] = bi;
+        }
+        barrier();
+        if (e == chosen_i[r]) taken = true;
+        barrier();
+    }
+
+    if (e == 0u) {
+        float total = 0.0;
+        for (uint r = 0; r < k; ++r) total += chosen_w[r];
+        const float inv = norm != 0u ? 1.0 / total : 1.0;
+        for (uint r = 0; r < k; ++r) {
+            ids[t * k + r] = chosen_i[r];
+            wts[t * k + r] = chosen_w[r] * inv;
+        }
+    }
+}

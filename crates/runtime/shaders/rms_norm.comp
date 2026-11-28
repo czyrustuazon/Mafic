@@ -1,0 +1,43 @@
+#version 460
+// M6: RMS norm with weight, one workgroup per row:
+//   out[r, i] = x[r, i] / sqrt(mean_i(x[r, :]^2) + eps) * w[i]
+// Rows of `width`; the weight has `width` entries and is shared by all rows, so the same
+// kernel does the model norms (width = hidden) and Qwen3's per-head QK-norm
+// (rows = tokens × heads, width = head_dim). In-place (out == x) is fine.
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(constant_id = 0) const uint WG_SIZE = 128;
+layout(local_size_x_id = 0) in;
+
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer Wt { float w[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { float outv[]; };
+
+layout(push_constant) uniform Push { uint width; float eps; };
+
+shared float partial[32];
+
+void main() {
+    const uint base = gl_WorkGroupID.x * width;
+    const uint tid = gl_LocalInvocationID.x;
+    float ss = 0.0;
+    for (uint i = tid; i < width; i += WG_SIZE) {
+        const float v = x[base + i];
+        ss = fma(v, v, ss);
+    }
+    ss = subgroupAdd(ss);
+    if (subgroupElect()) {
+        partial[gl_SubgroupID] = ss;
+    }
+    barrier();
+    float total = 0.0;
+    for (uint s = 0; s < gl_NumSubgroups; ++s) {
+        total += partial[s];
+    }
+    const float scale = inversesqrt(total / float(width) + eps);
+    for (uint i = tid; i < width; i += WG_SIZE) {
+        outv[base + i] = x[base + i] * scale * w[i];
+    }
+}

@@ -3,6 +3,7 @@
 mod bandwidth;
 mod compute;
 mod debug;
+mod exec;
 mod device;
 mod dossier;
 mod harness;
@@ -10,6 +11,7 @@ mod reduce;
 pub mod spv;
 
 pub use debug::{validation_issue_count, validation_requested, VALIDATION_ENV};
+pub use exec::{AsRange, BufferRange, DescriptorArena, Pipeline, Recorder};
 pub use device::{DeviceContext, PhysicalDeviceSummary, TransferQueue};
 pub use dossier::{DeviceDossier, DOSSIER_SCHEMA_VERSION};
 pub use bandwidth::{run_copy_bandwidth, BandwidthReport, CopyResult, Direction};

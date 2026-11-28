@@ -6,6 +6,7 @@
 
 use anyhow::{bail, Context, Result};
 use vulkan_llm_kernels::shapes::{PREFILL_M, QWEN3_30B_A3B};
+use vulkan_llm_kernels::profile::KernelProfiles;
 use vulkan_llm_kernels::{run_gemm, run_gemv, Check, GemmConfig, GemvConfig, MatmulRun, WeightType};
 use vulkan_llm_runtime::{validation_issue_count, DeviceContext};
 
@@ -19,6 +20,7 @@ fn main() -> Result<()> {
     let mut gemv = GemvConfig::default();
     let mut gemm = GemmConfig::default();
     let mut skip_lm_head = false;
+    let mut tuned = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -56,10 +58,12 @@ fn main() -> Result<()> {
                 gemm = GemmConfig { bm, bn, bk, tm, tn };
             }
             "--skip-lm-head" => skip_lm_head = true,
+            "--tuned" => tuned = true,
             "-h" | "--help" => {
                 println!(
                     "usage: vulkan-llm-matmul [--kernel gemv|gemm|all] [--wtype f32|f16|all] \
-                     [--runs K] [--m M] [--wg N] [--rows R] [--tile BM,BN,BK,TM,TN] [--skip-lm-head]"
+                     [--runs K] [--m M] [--wg N] [--rows R] [--tile BM,BN,BK,TM,TN] [--skip-lm-head] \
+                     [--tuned (per-shape configs from profiles/autotune; overrides --wg/--rows/--tile)]"
                 );
                 return Ok(());
             }
@@ -70,6 +74,18 @@ fn main() -> Result<()> {
     let ctx = DeviceContext::bootstrap()?;
     let device = ctx.device_name().to_string_lossy().into_owned();
     let validation = ctx.validation_enabled();
+    let profiles = if tuned { KernelProfiles::load_for(&ctx)? } else { KernelProfiles::empty() };
+    if tuned {
+        println!(
+            "  profile: {} ({} usable rows, {} stale)",
+            profiles
+                .path
+                .as_ref()
+                .map_or("none (defaults)".into(), |p| p.display().to_string()),
+            profiles.len(),
+            profiles.stale
+        );
+    }
 
     println!("vulkan-llm M4 matmul — Qwen3-30B-A3B shapes");
     println!("  device: {device}");
@@ -85,14 +101,33 @@ fn main() -> Result<()> {
                 if lm_head && skip_lm_head {
                     continue;
                 }
+                let mut source = String::new();
                 let r = match kernel {
-                    "gemv" => run_gemv(&ctx, shape.n, shape.k, wtype, gemv, runs)?,
+                    "gemv" => {
+                        let cfg = if tuned {
+                            let s = profiles.gemv(wtype, shape.n, shape.k);
+                            source = format!("  [{:?}]", s.source);
+                            s.config
+                        } else {
+                            gemv
+                        };
+                        run_gemv(&ctx, shape.n, shape.k, wtype, cfg, runs)?
+                    }
                     // Prefill only computes lm_head for the last token; skip it in GEMM.
                     _ if lm_head => continue,
-                    _ => run_gemm(&ctx, m, shape.n, shape.k, wtype, gemm, runs, Check::SampledRows(48))?,
+                    _ => {
+                        let cfg = if tuned {
+                            let s = profiles.gemm(wtype, m, shape.n, shape.k);
+                            source = format!("  [{:?}]", s.source);
+                            s.config
+                        } else {
+                            gemm
+                        };
+                        run_gemm(&ctx, m, shape.n, shape.k, wtype, cfg, runs, Check::SampledRows(48))?
+                    }
                 };
                 println!(
-                    "  {:<4} {:<3} {:<22} {:>5} {:>7} {:>5} {:<14} {:>10.1} {:>9.1} {:>8.2} {:>6.3}{}",
+                    "  {:<4} {:<3} {:<22} {:>5} {:>7} {:>5} {:<14} {:>10.1} {:>9.1} {:>8.2} {:>6.3}{}{}",
                     r.kernel,
                     r.wtype.label(),
                     shape.name,
@@ -104,7 +139,8 @@ fn main() -> Result<()> {
                     r.gbps(),
                     r.tflops(),
                     r.error_ratio,
-                    if r.ok() { "" } else { "  FAIL" }
+                    if r.ok() { "" } else { "  FAIL" },
+                    source
                 );
                 results.push(r);
             }

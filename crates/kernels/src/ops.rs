@@ -1,0 +1,377 @@
+//! M6 op set v1: pipelines for every inference op plus a method per op that records one
+//! dispatch into a [`Recorder`]. The M7 graph executor records whole layers with these;
+//! tests record a single op and compare with the CPU.
+//!
+//! Callers insert `rec.barrier()` between dependent ops.
+
+use anyhow::{ensure, Context, Result};
+use vulkan_llm_runtime::{
+    shader, BufferRange, DescriptorArena, DeviceContext, KernelDesc, Pipeline, Recorder,
+    SUBGROUP_SIZE,
+};
+
+use std::collections::HashMap;
+
+use crate::matmul::GemvConfig;
+use crate::profile::KernelProfiles;
+use crate::quant::{QType, QK};
+
+fn push(vals: &[u32]) -> Vec<u8> {
+    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn pipeline<'a>(
+    ctx: &'a DeviceContext,
+    name: &str,
+    buffers: u32,
+    push_bytes: u32,
+    spec: &[(u32, u32)],
+    subgroup32: bool,
+    wg: u32,
+) -> Result<Pipeline<'a>> {
+    Pipeline::new(
+        ctx,
+        &KernelDesc {
+            shader: shader(name).with_context(|| format!("{name} not embedded"))?,
+            storage_buffers: buffers,
+            push_constant_bytes: push_bytes,
+            spec_constants: spec,
+            required_subgroup_size: subgroup32.then_some(SUBGROUP_SIZE),
+            workgroup_size_x: wg,
+        },
+    )
+}
+
+/// Elementwise kernels: 256 threads, grid-strided, capped grid.
+const EW_WG: u32 = 256;
+const EW_MAX_GROUPS: u32 = 4096;
+/// Attention / norm / router workgroup.
+const ROW_WG: u32 = 128;
+
+fn ew_groups(n: u32) -> u32 {
+    n.div_ceil(EW_WG).clamp(1, EW_MAX_GROUPS)
+}
+
+/// Per-type GEMV configs (M6a: from the autotune profile; defaults otherwise).
+#[derive(Debug, Clone, Copy)]
+pub struct GemvConfigs {
+    pub f32: GemvConfig,
+    pub q4k: GemvConfig,
+    pub q6k: GemvConfig,
+}
+
+impl Default for GemvConfigs {
+    fn default() -> Self {
+        let c = GemvConfig { wg_size: 128, rows: 1 };
+        Self { f32: c, q4k: c, q6k: c }
+    }
+}
+
+impl GemvConfigs {
+    pub fn get(&self, q: QType) -> GemvConfig {
+        match q {
+            QType::F32 => self.f32,
+            QType::Q4K => self.q4k,
+            QType::Q6K => self.q6k,
+        }
+    }
+}
+
+pub struct Ops<'a> {
+    ctx: &'a DeviceContext,
+    gemv_cfg: GemvConfigs,
+    /// One pipeline per distinct (type, config); index 0..3 are the per-type defaults.
+    gemv: Vec<(QType, GemvConfig, Pipeline<'a>)>,
+    /// Tuned (type, n, k) → index into `gemv` (M6a).
+    gemv_by_shape: HashMap<(QType, u32, u32), usize>,
+    get_rows: [Pipeline<'a>; 3],
+    dequant: [Pipeline<'a>; 2],
+    rms_norm: Pipeline<'a>,
+    rope: Pipeline<'a>,
+    attention: Pipeline<'a>,
+    moe_route: Pipeline<'a>,
+    swiglu: Pipeline<'a>,
+    add: Pipeline<'a>,
+    moe_combine: Pipeline<'a>,
+}
+
+fn qi(q: QType) -> usize {
+    match q {
+        QType::F32 => 0,
+        QType::Q4K => 1,
+        QType::Q6K => 2,
+    }
+}
+
+impl<'a> Ops<'a> {
+    /// Ops with fixed per-type GEMV configs (no profile).
+    pub fn new(ctx: &'a DeviceContext, gemv_cfg: GemvConfigs) -> Result<Self> {
+        Self::with_profile(ctx, gemv_cfg, &KernelProfiles::empty(), &[])
+    }
+
+    /// Ops whose GEMVs for the listed `(type, n, k)` shapes use the profile's tuned
+    /// config (exact or nearest row); other shapes use `gemv_cfg`.
+    pub fn with_profile(
+        ctx: &'a DeviceContext,
+        gemv_cfg: GemvConfigs,
+        profiles: &KernelProfiles,
+        gemv_shapes: &[(QType, u32, u32)],
+    ) -> Result<Self> {
+        let g = |q: QType, c: GemvConfig| -> Result<(QType, GemvConfig, Pipeline<'a>)> {
+            ensure!(c.wg_size % SUBGROUP_SIZE == 0 && c.rows > 0, "bad GEMV config {c:?}");
+            let name = format!("gemv_q_{}", q.label());
+            Ok((q, c, pipeline(ctx, &name, 4, 16, &[(0, c.wg_size), (1, c.rows)], true, c.wg_size)?))
+        };
+        let mut gemv = vec![
+            g(QType::F32, gemv_cfg.f32)?,
+            g(QType::Q4K, gemv_cfg.q4k)?,
+            g(QType::Q6K, gemv_cfg.q6k)?,
+        ];
+        let mut gemv_by_shape = HashMap::new();
+        for &(q, n, k) in gemv_shapes {
+            let sel = profiles.gemv_q(q, n, k, gemv_cfg.get(q));
+            let idx = match gemv.iter().position(|(gq, gc, _)| *gq == q && *gc == sel.config) {
+                Some(i) => i,
+                None => {
+                    gemv.push(g(q, sel.config)?);
+                    gemv.len() - 1
+                }
+            };
+            log::debug!("gemv_q {} n={n} k={k}: {:?} ({:?})", q.label(), sel.config, sel.source);
+            gemv_by_shape.insert((q, n, k), idx);
+        }
+        let gr = |name: &str| pipeline(ctx, name, 3, 4, &[], true, SUBGROUP_SIZE);
+        let dq = |name: &str| pipeline(ctx, name, 2, 4, &[(0, EW_WG)], false, EW_WG);
+        let ew = |name: &str, buffers: u32, push_bytes: u32| {
+            pipeline(ctx, name, buffers, push_bytes, &[(0, EW_WG)], false, EW_WG)
+        };
+        let row = |name: &str, buffers: u32, push_bytes: u32| {
+            pipeline(ctx, name, buffers, push_bytes, &[(0, ROW_WG)], true, ROW_WG)
+        };
+        Ok(Self {
+            ctx,
+            gemv_cfg,
+            gemv,
+            gemv_by_shape,
+            get_rows: [gr("get_rows_f32")?, gr("get_rows_q4k")?, gr("get_rows_q6k")?],
+            dequant: [dq("dequant_f16_q4k")?, dq("dequant_f16_q6k")?],
+            rms_norm: row("rms_norm", 3, 8)?,
+            rope: pipeline(ctx, "rope", 3, 8, &[], false, 64)?,
+            attention: row("attention", 5, 24)?,
+            moe_route: row("moe_route", 3, 12)?,
+            swiglu: ew("swiglu", 3, 4)?,
+            add: ew("add", 2, 4)?,
+            moe_combine: ew("moe_combine", 3, 8)?,
+        })
+    }
+
+    pub fn gemv_configs(&self) -> GemvConfigs {
+        self.gemv_cfg
+    }
+
+    /// `y[c, 0..n] = W[e(c)] · x[c / x_div, 0..k]` for `columns` columns. `ids` selects
+    /// the expert per column (MoE); without it all columns use matrix 0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv(
+        &self,
+        rec: &mut Recorder,
+        arena: &mut DescriptorArena,
+        q: QType,
+        w: BufferRange,
+        x: BufferRange,
+        y: BufferRange,
+        ids: Option<BufferRange>,
+        n: u32,
+        k: u32,
+        columns: u32,
+        x_div: u32,
+    ) -> Result<()> {
+        ensure!(k as usize % QK == 0, "gemv: K={k} must be a multiple of {QK}");
+        ensure!(x_div >= 1 && columns >= 1, "gemv: bad columns/x_div");
+        let idx = self.gemv_by_shape.get(&(q, n, k)).copied().unwrap_or(qi(q));
+        let (_, cfg, p) = &self.gemv[idx];
+        let set = arena.bind(p, &[w, x, y, ids.unwrap_or(w)])?;
+        let groups_x = n.div_ceil(cfg.rows_per_workgroup());
+        rec.dispatch(p, set, [groups_x, columns, 1], &push(&[n, k, x_div, ids.is_some() as u32]))
+    }
+
+    /// `out[t, :] = dequant(W[ids[t], :])` (row width k).
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_rows(
+        &self,
+        rec: &mut Recorder,
+        arena: &mut DescriptorArena,
+        q: QType,
+        w: BufferRange,
+        ids: BufferRange,
+        out: BufferRange,
+        k: u32,
+        tokens: u32,
+    ) -> Result<()> {
+        ensure!(k as usize % QK == 0, "get_rows: K={k} must be a multiple of {QK}");
+        let p = &self.get_rows[qi(q)];
+        let set = arena.bind(p, &[w, ids, out])?;
+        rec.dispatch(p, set, [k / QK as u32, tokens, 1], &push(&[k]))
+    }
+
+    /// Dequantize `blocks` 256-element blocks of `w` into packed f16 `out`.
+    pub fn dequant_f16(
+        &self,
+        rec: &mut Recorder,
+        arena: &mut DescriptorArena,
+        q: QType,
+        w: BufferRange,
+        out: BufferRange,
+        blocks: u32,
+    ) -> Result<()> {
+        let p = match q {
+            QType::Q4K => &self.dequant[0],
+            QType::Q6K => &self.dequant[1],
+            QType::F32 => anyhow::bail!("dequant_f16: f32 weights need no dequant"),
+        };
+        let set = arena.bind(p, &[w, out])?;
+        let groups = (blocks * 32).div_ceil(EW_WG).clamp(1, 65535);
+        rec.dispatch(p, set, [groups, 1, 1], &push(&[blocks]))
+    }
+
+    /// RMS norm over `rows` rows of `width` with a shared `width`-long weight.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm(
+        &self,
+        rec: &mut Recorder,
+        arena: &mut DescriptorArena,
+        x: BufferRange,
+        w: BufferRange,
+        out: BufferRange,
+        rows: u32,
+        width: u32,
+        eps: f32,
+    ) -> Result<()> {
+        let set = arena.bind(&self.rms_norm, &[x, w, out])?;
+        rec.dispatch(&self.rms_norm, set, [rows, 1, 1], &push(&[width, eps.to_bits()]))
+    }
+
+    /// NeoX RoPE in place on `x[tokens][heads][head_dim]` using `pos[tokens]` and the
+    /// cos/sin table (see [`rope_table`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope(
+        &self,
+        rec: &mut Recorder,
+        arena: &mut DescriptorArena,
+        x: BufferRange,
+        pos: BufferRange,
+        table: BufferRange,
+        tokens: u32,
+        heads: u32,
+        head_dim: u32,
+    ) -> Result<()> {
+        let set = arena.bind(&self.rope, &[x, pos, table])?;
+        rec.dispatch(&self.rope, set, [tokens * heads, 1, 1], &push(&[heads, head_dim]))
+    }
+
+    /// Causal GQA attention for `tokens` queries at positions `pos0 ..` over the KV cache
+    /// (layout `[ctx][kv_heads][head_dim]`). `scores` needs `tokens*heads*ctx` floats.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention(
+        &self,
+        rec: &mut Recorder,
+        arena: &mut DescriptorArena,
+        q: BufferRange,
+        k_cache: BufferRange,
+        v_cache: BufferRange,
+        out: BufferRange,
+        scores: BufferRange,
+        tokens: u32,
+        heads: u32,
+        kv_heads: u32,
+        head_dim: u32,
+        ctx_len: u32,
+        pos0: u32,
+    ) -> Result<()> {
+        ensure!(head_dim <= 256, "attention: head_dim {head_dim} > 256");
+        ensure!(heads % kv_heads == 0, "attention: heads {heads} not a multiple of kv_heads {kv_heads}");
+        ensure!(pos0 + tokens <= ctx_len, "attention: positions past the context ({ctx_len})");
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let set = arena.bind(&self.attention, &[q, k_cache, v_cache, out, scores])?;
+        rec.dispatch(
+            &self.attention,
+            set,
+            [tokens * heads, 1, 1],
+            &push(&[heads, kv_heads, head_dim, ctx_len, pos0, scale.to_bits()]),
+        )
+    }
+
+    /// Softmax → top-k → (renormalized) weights per token.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_route(
+        &self,
+        rec: &mut Recorder,
+        arena: &mut DescriptorArena,
+        logits: BufferRange,
+        ids: BufferRange,
+        weights: BufferRange,
+        tokens: u32,
+        n_expert: u32,
+        k: u32,
+        normalize: bool,
+    ) -> Result<()> {
+        ensure!(n_expert <= ROW_WG, "moe_route: {n_expert} experts > {ROW_WG}");
+        ensure!(k <= 64 && k <= n_expert, "moe_route: bad k={k}");
+        let set = arena.bind(&self.moe_route, &[logits, ids, weights])?;
+        rec.dispatch(&self.moe_route, set, [tokens, 1, 1], &push(&[n_expert, k, normalize as u32]))
+    }
+
+    pub fn swiglu(
+        &self,
+        rec: &mut Recorder,
+        arena: &mut DescriptorArena,
+        gate: BufferRange,
+        up: BufferRange,
+        out: BufferRange,
+        n: u32,
+    ) -> Result<()> {
+        let set = arena.bind(&self.swiglu, &[gate, up, out])?;
+        rec.dispatch(&self.swiglu, set, [ew_groups(n), 1, 1], &push(&[n]))
+    }
+
+    /// `x += y` (n floats).
+    pub fn add(&self, rec: &mut Recorder, arena: &mut DescriptorArena, x: BufferRange, y: BufferRange, n: u32) -> Result<()> {
+        let set = arena.bind(&self.add, &[x, y])?;
+        rec.dispatch(&self.add, set, [ew_groups(n), 1, 1], &push(&[n]))
+    }
+
+    /// `x[t] += Σ_s weights[t,s] · y[t·k + s]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_combine(
+        &self,
+        rec: &mut Recorder,
+        arena: &mut DescriptorArena,
+        x: BufferRange,
+        y: BufferRange,
+        weights: BufferRange,
+        tokens: u32,
+        dim: u32,
+        k: u32,
+    ) -> Result<()> {
+        let set = arena.bind(&self.moe_combine, &[x, y, weights])?;
+        rec.dispatch(&self.moe_combine, set, [dim.div_ceil(EW_WG).max(1), tokens, 1], &push(&[dim, k]))
+    }
+
+    pub fn ctx(&self) -> &'a DeviceContext {
+        self.ctx
+    }
+}
+
+/// cos/sin table for NeoX RoPE: `[pos][head_dim/2]` of (cos, sin), computed in f64 as
+/// theta = pos · base^(-2i/head_dim).
+pub fn rope_table(ctx_len: u32, head_dim: u32, base: f64) -> Vec<[f32; 2]> {
+    let half = head_dim as usize / 2;
+    let mut t = Vec::with_capacity(ctx_len as usize * half);
+    for p in 0..ctx_len as usize {
+        for i in 0..half {
+            let theta = p as f64 * base.powf(-2.0 * i as f64 / head_dim as f64);
+            t.push([theta.cos() as f32, theta.sin() as f32]);
+        }
+    }
+    t
+}

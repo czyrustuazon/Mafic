@@ -1,9 +1,48 @@
 # Handoff — next session
 
 **Date scaffolded:** 2026-11-20  
-**Milestone status (2026-11-28):** **M0/M1a, M2, M3 closed on both boxes. M2b closed on the 4090; the M13 scenario is locked. M4 (GEMM + GEMV) and M4a (autotune CLI) closed on the 4090; 680M re-runs pending.** Next on the critical path: **M4b profile loader**.
+**Milestone status (2026-11-28):** **M0–M8 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** Next on the critical path: **M9 parity vs llama.cpp**.
 
-## ▶ Resume here (2026-11-28, after M4a)
+## ▶ Resume here (2026-11-28, after M8)
+
+> **⚠ Uncommitted work (if this note is still here).** M4b–M8 were written while GPG signing was blocked: commits are signed (`commit.gpgsign=true`) and gpg-agent's passphrase cache had expired, so `git commit` hung on pinentry. Unlock the key (e.g. `echo test | gpg --clearsign` in your own terminal), then commit everything (M4b, M5, M6, M6a, M7, M8) and delete this note.
+
+**What runs now:**
+
+```text
+cargo build --release --workspace
+target/release/vulkan-llm-run --model <Qwen3 GGUF> --prompt "..." [-n 64] [--chat] [--ids] [--top 5]
+target/release/vulkan-llm-tokenize <model.gguf> "<text>"       # ids; matches llama-tokenize
+target/release/vulkan-llm-gguf-dump <model.gguf>                 # metadata + tensor types
+target/release/vulkan-llm-roofline                               # M5 peaks + % of roof
+target/release/vulkan-llm-tune --kernel gemv_q                   # M6a quantized GEMV tuning
+cargo test --release --workspace                                 # all CPU-reference tests
+```
+
+| Model (Q4_K_M, 4090) | Decode (short ctx) | Prefill (552 tok) | llama.cpp CUDA |
+|---|---|---|---|
+| Qwen3-8B | 90 tok/s (111 GPU) | 197 tok/s | — |
+| Qwen3-Coder-30B-A3B | 128 tok/s (182 GPU) | 346 tok/s | tg 252, pp512 9613 |
+
+**Per milestone (details in RESULTS):**
+
+- **M4b** `kernels::profile::KernelProfiles`: exact → nearest (log-distance) → default; stale rows (fingerprint/`spv_hash`) dropped. `vulkan-llm-matmul --tuned`.
+- **M5** `vulkan-llm-roofline`: measured 975 GB/s, 74.7 TFLOP/s FP32. GEMV 88–100% of the memory roof on big shapes; GEMM 13–37% of FP32 peak.
+- **M6** ops (`crates/kernels/src/ops.rs`, shaders in `crates/runtime/shaders/`): batched quant GEMV (F32/Q4_K/Q6_K, MoE expert indirection), get_rows, dequant→f16, RMS/QK norm, NeoX RoPE (host f64 cos/sin table), naive causal GQA attention, MoE route (softmax/top-k/renorm), SwiGLU, add, MoE combine. `tests/ops.rs` checks each vs CPU; Q4_K/Q6_K CPU dequant ported from ggml.
+- **M6a** `gemv_q` rows in the profile (18 shapes of both models); `Ops::with_profile` builds one pipeline per distinct (type, config).
+- **M7** `crates/graph`: `Model::load` (one device buffer per tensor, streamed reads, no mmap), `Session::forward` records the whole model into one command buffer per call; KV cache `[ctx][kv_heads][head_dim]` f32; runtime `exec.rs` (Pipeline, DescriptorArena with reset, Recorder, buffer ranges).
+- **M8** GGUF reader (`crates/gguf`), byte-level BPE tokenizer with the qwen2 pre-tokenizer (lookahead emulated) — **matches llama-tokenize on 8 test strings** (specials, code, CJK/emoji, whitespace). Greedy CLI with streaming, Qwen chat format (empty think block only when the GGUF template has `<think>`; Qwen3-Coder has none).
+
+**Parity spot-check (not M9 yet):** Qwen3-8B "The capital of France is" → both say " Paris." then diverge at a near-tie (ours: " the" 21.46 vs " Germany" 21.29 vs " Italy" 21.28; llama.cpp CUDA picks Germany). llama.cpp's CUDA matmuls quantize activations to Q8_1, so a 0.17-logit flip is expected; M9 must compare against an f32-activation reference or with a tolerance.
+
+**Next: M9.** Plan:
+1. Reference logits: llama.cpp **CPU** (`-ngl 0`) also quantizes activations (Q8_K); options are `llama-eval-callback`-style per-layer dumps, or a tiny f64 CPU forward in Rust for the first 1–2 layers (we have every reference op) to check layer outputs exactly.
+2. Compare top-k logits per step with tolerance over 3 prompts × 64 tokens; compare MoE expert ids for the first tokens.
+3. Then perf: dequant+GEMM prefill (dense) / grouped-by-expert GEMM (MoE), flash-style attention, fused GEMVs, fewer barriers.
+
+Also owed: re-run M4–M8 on the 680M (the 30B won't fit there; use Qwen3-8B), Vulkan llama.cpp baseline (M2b), and the Blossom `llama-server` was stopped for these runs (restart it if you need it).
+
+### M4a summary (2026-11-28)
 
 **M4a done on the 4090.** The DB is [profiles/autotune/nvidia-geforce-rtx-4090-2684.json](../profiles/autotune/nvidia-geforce-rtx-4090-2684.json) (26 rows: GEMV 7 shapes + GEMM 6 shapes, × f16/f32). Schema and run line: [strategy/autotuning.md § As implemented](strategy/autotuning.md#as-implemented-m4a-2026-11-28).
 
@@ -12,7 +51,7 @@
 - **GEMM gains 1.14–2.46× over the default tile** (best 27.7 TFLOP/s attn_q at 128×128×8 t8×2; small-N router/KV want 32×32×8 t2×2). **GEMV gains ≤1.26×**: it is already at ~850–980 GB/s on large shapes.
 - The M4 "f32 lm_head only 466 GB/s" was a warm-up artifact: with the protocol's 10 warm-ups it is 979 GB/s. The M4 bench binary only does 1 warm-up; trust tune numbers.
 
-**Next: M4b.** The runtime/kernels side reads `profiles/autotune/<slug>.json`, drops rows whose `fingerprint` or `spv_hash` don't match the running device/SPIR-V, picks the exact `shape_bucket` (else the nearest shape by log-distance on M/N/K, same kernel+dtype), and falls back to `GemvConfig::default()` / `GemmConfig::default()` (= YAML seed). Wire it into `vulkan-llm-matmul` (`--tuned`) so the bench proves the loader. Then **M5** roofline rows. Also owed: re-run M4 + M4a on the 680M.
+M4b followed (see Resume here).
 
 ### M4 summary (2026-11-28)
 
@@ -67,7 +106,8 @@ M2b is done (Dr Light pause over). Everything is in [RESULTS](../profiling/RESUL
 | Strategy docs | [VISION.md](../VISION.md), [PLAN.md](PLAN.md), [strategy/](strategy/) |
 | M2b PCIe probe | `cargo run --release -p vulkan-llm-runtime --bin vulkan-llm-pcie` |
 | M4 kernels | GLSL in [crates/runtime/shaders/](../crates/runtime/shaders/) (`gemv.glsl`, `gemm.glsl` + `*_f16.comp` / `*_f32.comp` variant wrappers); host code, CPU references and Qwen3 shapes in [crates/kernels/](../crates/kernels/); bench bin `vulkan-llm-matmul` |
-| Stubs | `tune`, `graph`, `gguf`, `serve` crates |
+| M6–M8 inference | ops in `crates/kernels/src/ops.rs`; GGUF + tokenizer in `crates/gguf`; model + executor + `vulkan-llm-run` in `crates/graph` |
+| Stubs | `serve` crate |
 
 ## Immediate next steps (in order)
 
@@ -147,10 +187,10 @@ Do **not** start GGUF or paging until **M4b** (loader reads autotune DB) works.
 DONE         → M1 smoke, M1a validation, M2 dossier, M3 subgroup reduce + timers (680M)
 DONE         → M2b wedge feasibility (4090), M13 scenario locked
 DONE         → M4 GEMM/GEMV (4090; 680M re-run pending)
-DONE         → M4a tune CLI (4090)
-YOU ARE HERE → M4b profile loader
-Next gate    → M4b profile loader → M5 roofline
-Critical     → M4b profile loader → M6–M9 decode → M10–M12 residency → M13 VRAM wedge
+DONE         → M4a tune CLI, M4b loader, M5 roofline, M6 ops, M6a, M7 executor, M8 GGUF + tokenizer (4090)
+YOU ARE HERE → M9 parity vs llama.cpp
+Next gate    → M9 → M10 budget allocator
+Critical     → M9 → M10–M12 residency → M13 VRAM wedge
 ```
 
 Full checklist: [PLAN.md](PLAN.md#milestone-checklist)

@@ -575,6 +575,7 @@ name = "vulkan-llm-gguf"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "regex",
 ]
 
 [[package]]
@@ -582,6 +583,12 @@ name = "vulkan-llm-graph"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "bytemuck",
+ "env_logger",
+ "log",
+ "vulkan-llm-gguf",
+ "vulkan-llm-kernels",
+ "vulkan-llm-runtime",
 ]
 
 [[package]]
@@ -592,6 +599,8 @@ dependencies = [
  "bytemuck",
  "env_logger",
  "log",
+ "serde",
+ "serde_json",
  "vulkan-llm-runtime",
 ]
 

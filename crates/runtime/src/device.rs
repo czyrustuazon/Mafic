@@ -192,6 +192,18 @@ impl DeviceContext {
         )
     }
 
+    /// `maxMemoryAllocationSize` (Vulkan 1.1): the biggest single allocation. 2 GiB on the
+    /// 680M, so large tensors must be split.
+    pub fn max_memory_allocation_size(&self) -> u64 {
+        let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11);
+        unsafe {
+            self.instance
+                .get_physical_device_properties2(self.physical_device, &mut p2)
+        };
+        p11.max_memory_allocation_size
+    }
+
     /// Filename stem shared by `profiles/device/` and `profiles/autotune/`.
     pub fn slug(&self) -> String {
         crate::dossier::slugify(&self.device_name().to_string_lossy(), self.properties.device_id)

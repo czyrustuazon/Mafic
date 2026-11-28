@@ -3,5 +3,14 @@ name = "vulkan-llm-gguf"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "vulkan-llm-gguf-dump"
+path = "src/bin/gguf_dump.rs"
+
+[[bin]]
+name = "vulkan-llm-tokenize"
+path = "src/bin/tokenize.rs"
+
 [dependencies]
 anyhow.workspace = true
+regex = "1"

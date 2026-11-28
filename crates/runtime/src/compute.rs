@@ -213,7 +213,7 @@ impl Drop for DeviceBuffer<'_> {
 }
 
 /// First memory type with `wanted`, preferring ones without `avoid`.
-fn find_memory_type_avoiding(
+pub(crate) fn find_memory_type_avoiding(
     ctx: &DeviceContext,
     type_bits: u32,
     wanted: vk::MemoryPropertyFlags,
@@ -446,7 +446,7 @@ impl Drop for ComputeKernel<'_> {
     }
 }
 
-fn check_required_subgroup_size(ctx: &DeviceContext, size: u32, wg_x: u32) -> Result<()> {
+pub(crate) fn check_required_subgroup_size(ctx: &DeviceContext, size: u32, wg_x: u32) -> Result<()> {
     let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
     let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p13);
     unsafe {
@@ -657,9 +657,14 @@ impl<'a> Submitter<'a> {
     /// Copy `data` into the start of `dst` through a temporary host-visible staging buffer.
     /// Later compute dispatches see the data.
     pub fn upload(&self, dst: &dyn GpuBuffer, data: &[u8]) -> Result<()> {
+        self.upload_at(dst, 0, data)
+    }
+
+    /// Like [`Self::upload`], writing at byte `offset` of `dst` (fill big buffers in chunks).
+    pub fn upload_at(&self, dst: &dyn GpuBuffer, offset: u64, data: &[u8]) -> Result<()> {
         ensure!(
-            data.len() as u64 <= dst.size(),
-            "upload of {} bytes into a {}-byte buffer",
+            offset + data.len() as u64 <= dst.size(),
+            "upload of {} bytes at offset {offset} into a {}-byte buffer",
             data.len(),
             dst.size()
         );
@@ -670,7 +675,7 @@ impl<'a> Submitter<'a> {
         staging.bytes_mut().copy_from_slice(data);
         let (src, dst, size) = (staging.buffer, dst.handle(), data.len() as u64);
         self.run_once(|device, cmd| unsafe {
-            device.cmd_copy_buffer(cmd, src, dst, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size }]);
+            device.cmd_copy_buffer(cmd, src, dst, &[vk::BufferCopy { src_offset: 0, dst_offset: offset, size }]);
             let to_shader = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COPY)
                 .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)

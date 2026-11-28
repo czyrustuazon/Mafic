@@ -4,7 +4,13 @@
 //! SPIR-V); this crate picks variants, fills specialization constants and checks results.
 
 pub mod matmul;
+pub mod ops;
+pub mod profile;
+pub mod profile_db;
+pub mod qbench;
+pub mod quant;
 pub mod reference;
+pub mod roofline;
 pub mod shapes;
 
 pub use matmul::{

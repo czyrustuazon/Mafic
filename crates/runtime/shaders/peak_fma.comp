@@ -1,0 +1,28 @@
+#version 460
+// M5: measured FP32 FMA throughput. Eight independent FMA chains per thread; the multiplier
+// and addend come from push constants so the compiler can't fold the loop. Each FMA counts
+// as 2 FLOPs.
+
+layout(constant_id = 0) const uint WG_SIZE = 256;
+layout(local_size_x_id = 0) in;
+
+layout(set = 0, binding = 0) writeonly buffer Dst { float dst[]; };
+
+layout(push_constant) uniform Push { uint iters; float mul; float add; };
+
+void main() {
+    const float s = float(gl_GlobalInvocationID.x) * 1e-7;
+    float a0 = s, a1 = s + 1.0, a2 = s + 2.0, a3 = s + 3.0;
+    float a4 = s + 4.0, a5 = s + 5.0, a6 = s + 6.0, a7 = s + 7.0;
+    for (uint i = 0; i < iters; ++i) {
+        a0 = fma(a0, mul, add);
+        a1 = fma(a1, mul, add);
+        a2 = fma(a2, mul, add);
+        a3 = fma(a3, mul, add);
+        a4 = fma(a4, mul, add);
+        a5 = fma(a5, mul, add);
+        a6 = fma(a6, mul, add);
+        a7 = fma(a7, mul, add);
+    }
+    dst[gl_GlobalInvocationID.x] = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+}

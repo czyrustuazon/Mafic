@@ -1,0 +1,28 @@
+#version 460
+// M6: rotary position embedding, NeoX layout (Qwen2/3): within each head, element i pairs
+// with i + head_dim/2. In place on x[tokens][heads][head_dim].
+//
+// cos/sin come from a host-built table rope[pos][head_dim/2] of (cos, sin) pairs computed
+// in f64: GPU sin/cos lose accuracy at the large angles late positions produce.
+// One workgroup per (token, head); one thread per pair.
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer Pos { uint pos[]; };
+layout(set = 0, binding = 2) readonly buffer Table { vec2 cs[]; };
+
+layout(push_constant) uniform Push { uint n_heads; uint head_dim; };
+
+void main() {
+    const uint t = gl_WorkGroupID.x / n_heads;
+    const uint half_dim = head_dim / 2u;
+    const uint base = gl_WorkGroupID.x * head_dim;
+    for (uint i = gl_LocalInvocationID.x; i < half_dim; i += 64u) {
+        const vec2 c = cs[pos[t] * half_dim + i];
+        const float a = x[base + i];
+        const float b = x[base + i + half_dim];
+        x[base + i] = a * c.x - b * c.y;
+        x[base + i + half_dim] = a * c.y + b * c.x;
+    }
+}

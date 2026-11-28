@@ -72,7 +72,7 @@ Correctness and benchmark tests target **Qwen 30B**: one architecture family (Qw
 | **Acceptance / wedge** | **Qwen3-30B-A3B** (local file: `Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf`) | `qwen3moe` | 17.3 GB | M9 parity vs llama.cpp, M2b baseline, M13 wedge (4090, full and 16 GB cap) |
 | Bring-up | Qwen3-8B | `qwen3` (dense) | 4.7 GB | First M8/M9 green on both boxes; the 680M's end-to-end model (the 30B doesn't fit its ~12 GB host-visible heap) |
 
-Shapes to tune for and test (Qwen3-30B-A3B, from the model config; confirm from GGUF metadata at M8): hidden 2048; 32 query heads and 4 KV heads, head_dim 128 (q 4096, kv 512); per-expert FFN 768; 128 experts, top-8; vocab 151 936; RoPE θ = 1e6; RMS-norm eps 1e-6. M4/M4a GEMV shape buckets should include these (2048→4096, 2048→512, 4096→2048, 2048→768 per expert, 768→2048, 2048→151 936).
+Shapes to tune for and test (Qwen3-30B-A3B, from the model config; confirm from GGUF metadata at M8): hidden 2048; 32 query heads and 4 KV heads, head_dim 128 (q 4096, kv 512); per-expert FFN 768; 128 experts, top-8; vocab 151 936; RoPE θ = 1e6 (confirmed from GGUF 2026-11-28: **Qwen3-Coder-30B-A3B uses θ = 1e7**, Qwen3-8B 1e6; the loader reads it from metadata); RMS-norm eps 1e-6. M4/M4a GEMV shape buckets should include these (2048→4096, 2048→512, 4096→2048, 2048→768 per expert, 768→2048, 2048→151 936).
 
 Both models share the attention block (GQA + per-head **QK RMS-norm**), the tokenizer (byte-level BPE, Qwen2 pre-tokenizer regex) and the chat template, so the dense model de-risks everything except routing.
 
@@ -134,7 +134,7 @@ Detail: [strategy/autotuning.md](strategy/autotuning.md)
 
 | ID | Milestone | Done when |
 |----|-----------|-----------|
-| M6 | Op set v1 | Embedding lookup (get_rows), RMS norm (incl. per-head **QK-norm**), RoPE (NeoX, θ=1e6), attention (naive, GQA-aware; KV cache write + read), softmax (subgroup-32), SwiGLU/SiLU-mul, residual add, **fused dequant GEMV** (Q4_K, Q6_K) for decode, dequant + GEMM for prefill. **MoE:** router GEMV + softmax + top-8 select (renormalized weights), **expert-gather GEMV** (per-token expert ids index the stacked `ffn_*_exps` tensors, like ggml `mul_mat_id`), weighted expert sum |
+| M6 | Op set v1 | Embedding lookup (get_rows), RMS norm (incl. per-head **QK-norm**), RoPE (NeoX, θ from GGUF), attention (naive, GQA-aware; KV cache write + read), softmax (subgroup-32), SwiGLU/SiLU-mul, residual add, **fused dequant GEMV** (Q4_K, Q6_K) for decode, dequant + GEMM for prefill. **MoE:** router GEMV + softmax + top-8 select (renormalized weights), **expert-gather GEMV** (per-token expert ids index the stacked `ffn_*_exps` tensors, like ggml `mul_mat_id`), weighted expert sum |
 | M6a | Autotune per kernel | Each op registers sweep ranges in `tune` crate (expert GEMV tuned at the 2048↔768 expert shapes) |
 | M7 | Graph executor | Static layer loop; pipelines/descriptors cached; **one command buffer per token**; KV cache allocation; data-dependent expert ids stay on the GPU (indirect indexing, no host round-trip per layer) |
 | M8 | GGUF loader subset | Qwen3 family only (`qwen3` dense + `qwen3moe`); Q4_K_M quant mix (expected **Q4_K + Q6_K + F32**; confirm by dumping the GGUF tensor types and add whatever else appears); mmap + upload to device, splitting tensors over the 680M's 2 GiB allocation cap; **byte-level BPE tokenizer from GGUF vocab/merges** (Qwen2 pre-tokenizer regex) + greedy sampler |
@@ -255,7 +255,8 @@ Copy to issues or `.task.md` as you go.
 - [x] M3 subgroup-32 reduction + GPU timestamps + GLSL toolchain (680M 2026-11-27; 4090 re-run pending)
 - [x] M4 GEMM/GEMV, FP16/FP32, spec-constant tiles (4090 2026-11-28; 680M re-run pending)
 - [x] M4a autotune v1: `vulkan-llm-tune`, profile DB v1 (4090 2026-11-28; 680M pending)
-- [ ] M4b profile loader + M5 roofline
-- [ ] M6–M9 Kernel MVP + GGUF decode
+- [x] M4b profile loader (2026-11-28) + M5 roofline (4090: 975 GB/s, 74.7 TFLOP/s measured)
+- [x] M6 op set + M6a gemv_q tuning + M7 executor + M8 GGUF/tokenizer: Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on the 4090 (2026-11-28)
+- [ ] M9 parity vs llama.cpp (tokens + logits)
 - [ ] M10–M13 Residency wedge benchmark
 - [ ] M14–M16 Serve + reproduce + AMD

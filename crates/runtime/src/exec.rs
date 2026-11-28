@@ -1,0 +1,455 @@
+//! Executor primitives (M6/M7): pipelines without a baked-in descriptor set, a descriptor
+//! arena, buffer ranges (bind a slice of a buffer, e.g. one KV-cache window), and a command
+//! recorder that puts many dispatches + barriers + copies into one command buffer.
+//!
+//! The M7 graph executor builds every pipeline and descriptor set once, then records one
+//! command buffer per token.
+
+use anyhow::{ensure, Context, Result};
+use ash::vk;
+
+use crate::compute::{GpuBuffer, KernelDesc};
+use crate::device::DeviceContext;
+
+/// A bindable window of a buffer.
+#[derive(Debug, Clone, Copy)]
+pub struct BufferRange {
+    pub buffer: vk::Buffer,
+    pub offset: u64,
+    pub range: u64,
+}
+
+pub trait AsRange {
+    fn whole(&self) -> BufferRange;
+    /// `[offset, offset + len)` of the buffer.
+    fn slice(&self, offset: u64, len: u64) -> BufferRange;
+}
+
+impl<T: GpuBuffer + ?Sized> AsRange for T {
+    fn whole(&self) -> BufferRange {
+        BufferRange { buffer: self.handle(), offset: 0, range: self.size() }
+    }
+    fn slice(&self, offset: u64, len: u64) -> BufferRange {
+        debug_assert!(offset + len <= self.size(), "slice past end of buffer");
+        BufferRange { buffer: self.handle(), offset, range: len }
+    }
+}
+
+/// Compute pipeline + layouts; descriptor sets come from a [`DescriptorArena`].
+pub struct Pipeline<'a> {
+    ctx: &'a DeviceContext,
+    module: vk::ShaderModule,
+    pub set_layout: vk::DescriptorSetLayout,
+    pub layout: vk::PipelineLayout,
+    pub pipeline: vk::Pipeline,
+    pub storage_buffers: u32,
+    pub push_constant_bytes: u32,
+    pub name: &'static str,
+    pub spv_hash: &'static str,
+}
+
+impl<'a> Pipeline<'a> {
+    pub fn new(ctx: &'a DeviceContext, desc: &KernelDesc) -> Result<Self> {
+        let device = &ctx.device;
+        if let Some(size) = desc.required_subgroup_size {
+            crate::compute::check_required_subgroup_size(ctx, size, desc.workgroup_size_x)?;
+        }
+        let module = unsafe {
+            device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(desc.shader.words),
+                None,
+            )?
+        };
+        let mut this = Self {
+            ctx,
+            module,
+            set_layout: vk::DescriptorSetLayout::null(),
+            layout: vk::PipelineLayout::null(),
+            pipeline: vk::Pipeline::null(),
+            storage_buffers: desc.storage_buffers,
+            push_constant_bytes: desc.push_constant_bytes,
+            name: desc.shader.name,
+            spv_hash: desc.shader.spv_hash,
+        };
+        let bindings: Vec<_> = (0..desc.storage_buffers)
+            .map(|b| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(b)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            })
+            .collect();
+        this.set_layout = unsafe {
+            device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?
+        };
+        let push_ranges = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .offset(0)
+            .size(desc.push_constant_bytes)];
+        let set_layouts = [this.set_layout];
+        let mut layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+        if desc.push_constant_bytes > 0 {
+            layout_info = layout_info.push_constant_ranges(&push_ranges);
+        }
+        this.layout = unsafe { device.create_pipeline_layout(&layout_info, None)? };
+
+        let spec_entries: Vec<_> = desc
+            .spec_constants
+            .iter()
+            .enumerate()
+            .map(|(i, &(id, _))| vk::SpecializationMapEntry {
+                constant_id: id,
+                offset: (i * 4) as u32,
+                size: 4,
+            })
+            .collect();
+        let spec_data: Vec<u32> = desc.spec_constants.iter().map(|&(_, v)| v).collect();
+        let spec_info = vk::SpecializationInfo::default()
+            .map_entries(&spec_entries)
+            .data(bytemuck::cast_slice(&spec_data));
+        let mut required = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(desc.required_subgroup_size.unwrap_or(0));
+        let mut stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(c"main")
+            .specialization_info(&spec_info);
+        if desc.required_subgroup_size.is_some() {
+            stage = stage
+                .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
+                .push_next(&mut required);
+        }
+        this.pipeline = unsafe {
+            device
+                .create_compute_pipelines(
+                    vk::PipelineCache::null(),
+                    &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(this.layout)],
+                    None,
+                )
+                .map_err(|(_, e)| e)
+                .with_context(|| format!("create pipeline for {}", desc.shader.name))?[0]
+        };
+        Ok(this)
+    }
+}
+
+impl Drop for Pipeline<'_> {
+    fn drop(&mut self) {
+        let device = &self.ctx.device;
+        unsafe {
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.layout, None);
+            device.destroy_descriptor_set_layout(self.set_layout, None);
+            device.destroy_shader_module(self.module, None);
+        }
+    }
+}
+
+/// Pool of storage-buffer descriptor sets, grown in chunks. [`Self::reset`] recycles every
+/// set at once (call it when no submitted work still uses them, e.g. once per token).
+pub struct DescriptorArena<'a> {
+    ctx: &'a DeviceContext,
+    pools: Vec<vk::DescriptorPool>,
+    /// Index of the pool currently handing out sets.
+    current: usize,
+    left_in_pool: u32,
+}
+
+const SETS_PER_POOL: u32 = 1024;
+const MAX_BINDINGS_PER_SET: u32 = 8;
+
+impl<'a> DescriptorArena<'a> {
+    pub fn new(ctx: &'a DeviceContext) -> Self {
+        Self { ctx, pools: Vec::new(), current: 0, left_in_pool: 0 }
+    }
+
+    /// Return every allocated set to its pool (pools are kept for reuse).
+    pub fn reset(&mut self) -> Result<()> {
+        for &p in &self.pools {
+            unsafe {
+                self.ctx
+                    .device
+                    .reset_descriptor_pool(p, vk::DescriptorPoolResetFlags::empty())?
+            };
+        }
+        self.current = 0;
+        self.left_in_pool = if self.pools.is_empty() { 0 } else { SETS_PER_POOL };
+        Ok(())
+    }
+
+    /// Allocate a set for `pipeline` pointing binding i at `ranges[i]`.
+    pub fn bind(&mut self, pipeline: &Pipeline, ranges: &[BufferRange]) -> Result<vk::DescriptorSet> {
+        ensure!(
+            ranges.len() as u32 == pipeline.storage_buffers,
+            "{} expects {} buffers, got {}",
+            pipeline.name,
+            pipeline.storage_buffers,
+            ranges.len()
+        );
+        ensure!(pipeline.storage_buffers <= MAX_BINDINGS_PER_SET, "too many bindings");
+        let align = self.ctx.properties.limits.min_storage_buffer_offset_alignment;
+        for r in ranges {
+            ensure!(
+                r.offset % align == 0,
+                "{}: buffer offset {} not aligned to minStorageBufferOffsetAlignment {align}",
+                pipeline.name,
+                r.offset
+            );
+        }
+        let device = &self.ctx.device;
+        if self.left_in_pool == 0 {
+            // Move to the next pool, creating it if this arena never needed it before.
+            if !self.pools.is_empty() {
+                self.current += 1;
+            }
+            if self.current >= self.pools.len() {
+                let sizes = [vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::STORAGE_BUFFER,
+                    descriptor_count: SETS_PER_POOL * MAX_BINDINGS_PER_SET,
+                }];
+                let pool = unsafe {
+                    device.create_descriptor_pool(
+                        &vk::DescriptorPoolCreateInfo::default()
+                            .max_sets(SETS_PER_POOL)
+                            .pool_sizes(&sizes),
+                        None,
+                    )?
+                };
+                self.pools.push(pool);
+                self.current = self.pools.len() - 1;
+            }
+            self.left_in_pool = SETS_PER_POOL;
+        }
+        let layouts = [pipeline.set_layout];
+        let set = unsafe {
+            device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(self.pools[self.current])
+                    .set_layouts(&layouts),
+            )?[0]
+        };
+        self.left_in_pool -= 1;
+        let infos: Vec<_> = ranges
+            .iter()
+            .map(|r| vk::DescriptorBufferInfo::default().buffer(r.buffer).offset(r.offset).range(r.range))
+            .collect();
+        let writes: Vec<_> = infos
+            .iter()
+            .enumerate()
+            .map(|(i, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(i as u32)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(info))
+            })
+            .collect();
+        unsafe { device.update_descriptor_sets(&writes, &[]) };
+        Ok(set)
+    }
+}
+
+impl Drop for DescriptorArena<'_> {
+    fn drop(&mut self) {
+        for &p in &self.pools {
+            unsafe { self.ctx.device.destroy_descriptor_pool(p, None) };
+        }
+    }
+}
+
+/// One primary command buffer on the compute queue, re-recorded per submission.
+pub struct Recorder<'a> {
+    ctx: &'a DeviceContext,
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    queries: vk::QueryPool,
+    recording: bool,
+    pub dispatches: usize,
+}
+
+impl<'a> Recorder<'a> {
+    pub fn new(ctx: &'a DeviceContext) -> Result<Self> {
+        let device = &ctx.device;
+        let mut this = Self {
+            ctx,
+            pool: vk::CommandPool::null(),
+            cmd: vk::CommandBuffer::null(),
+            fence: vk::Fence::null(),
+            queries: vk::QueryPool::null(),
+            recording: false,
+            dispatches: 0,
+        };
+        unsafe {
+            this.pool = device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(ctx.compute_queue_family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )?;
+            this.cmd = device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(this.pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0];
+            this.fence = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            if ctx.timestamp_valid_bits > 0 {
+                this.queries = device.create_query_pool(
+                    &vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2),
+                    None,
+                )?;
+            }
+        }
+        Ok(this)
+    }
+
+    pub fn begin(&mut self) -> Result<()> {
+        ensure!(!self.recording, "already recording");
+        let device = &self.ctx.device;
+        unsafe {
+            device.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
+            device.begin_command_buffer(
+                self.cmd,
+                &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            if self.queries != vk::QueryPool::null() {
+                device.cmd_reset_query_pool(self.cmd, self.queries, 0, 2);
+                device.cmd_write_timestamp2(self.cmd, vk::PipelineStageFlags2::ALL_COMMANDS, self.queries, 0);
+            }
+        }
+        self.recording = true;
+        self.dispatches = 0;
+        Ok(())
+    }
+
+    pub fn dispatch(
+        &mut self,
+        pipeline: &Pipeline,
+        set: vk::DescriptorSet,
+        groups: [u32; 3],
+        push: &[u8],
+    ) -> Result<()> {
+        ensure!(self.recording, "not recording");
+        ensure!(
+            push.len() as u32 == pipeline.push_constant_bytes,
+            "{}: push constants want {} bytes, got {}",
+            pipeline.name,
+            pipeline.push_constant_bytes,
+            push.len()
+        );
+        let limits = self.ctx.properties.limits.max_compute_work_group_count;
+        ensure!(
+            groups.iter().zip(limits).all(|(&g, l)| g <= l) && groups.iter().all(|&g| g > 0),
+            "{}: dispatch {groups:?} outside 1..={limits:?}",
+            pipeline.name
+        );
+        let device = &self.ctx.device;
+        unsafe {
+            device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline.pipeline);
+            device.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline.layout, 0, &[set], &[]);
+            if !push.is_empty() {
+                device.cmd_push_constants(self.cmd, pipeline.layout, vk::ShaderStageFlags::COMPUTE, 0, push);
+            }
+            device.cmd_dispatch(self.cmd, groups[0], groups[1], groups[2]);
+        }
+        self.dispatches += 1;
+        Ok(())
+    }
+
+    /// Full memory barrier between compute/transfer work: everything recorded before is
+    /// visible to everything recorded after. Coarse on purpose (correctness first).
+    pub fn barrier(&mut self) {
+        let b = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::COPY)
+            .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::COPY)
+            .dst_access_mask(
+                vk::AccessFlags2::SHADER_STORAGE_READ
+                    | vk::AccessFlags2::SHADER_STORAGE_WRITE
+                    | vk::AccessFlags2::TRANSFER_READ
+                    | vk::AccessFlags2::TRANSFER_WRITE,
+            )];
+        unsafe {
+            self.ctx
+                .device
+                .cmd_pipeline_barrier2(self.cmd, &vk::DependencyInfo::default().memory_barriers(&b))
+        };
+    }
+
+    pub fn copy(&mut self, src: BufferRange, dst: BufferRange, size: u64) {
+        unsafe {
+            self.ctx.device.cmd_copy_buffer(
+                self.cmd,
+                src.buffer,
+                dst.buffer,
+                &[vk::BufferCopy { src_offset: src.offset, dst_offset: dst.offset, size }],
+            )
+        };
+    }
+
+    /// Fill a range with a repeated u32 (offset and size multiples of 4).
+    pub fn fill(&mut self, dst: BufferRange, value: u32) {
+        unsafe { self.ctx.device.cmd_fill_buffer(self.cmd, dst.buffer, dst.offset, dst.range, value) };
+    }
+
+    /// End, submit, wait. Returns GPU ns between begin and end (if timestamps exist).
+    pub fn submit_wait(&mut self) -> Result<Option<f64>> {
+        ensure!(self.recording, "not recording");
+        let device = &self.ctx.device;
+        unsafe {
+            if self.queries != vk::QueryPool::null() {
+                device.cmd_write_timestamp2(self.cmd, vk::PipelineStageFlags2::ALL_COMMANDS, self.queries, 1);
+            }
+            let to_host = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST | vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ | vk::AccessFlags2::MEMORY_READ)];
+            device.cmd_pipeline_barrier2(self.cmd, &vk::DependencyInfo::default().memory_barriers(&to_host));
+            device.end_command_buffer(self.cmd)?;
+            self.recording = false;
+            let cmds = [vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd)];
+            device.queue_submit2(
+                self.ctx.compute_queue,
+                &[vk::SubmitInfo2::default().command_buffer_infos(&cmds)],
+                self.fence,
+            )?;
+            device.wait_for_fences(&[self.fence], true, u64::MAX)?;
+            device.reset_fences(&[self.fence])?;
+            if self.queries == vk::QueryPool::null() {
+                return Ok(None);
+            }
+            let mut stamps = [0u64; 2];
+            device.get_query_pool_results(
+                self.queries,
+                0,
+                &mut stamps,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            )?;
+            Ok(Some(crate::compute::ticks_to_ns(
+                stamps,
+                self.ctx.timestamp_valid_bits,
+                self.ctx.properties.limits.timestamp_period,
+            )))
+        }
+    }
+}
+
+impl Drop for Recorder<'_> {
+    fn drop(&mut self) {
+        let device = &self.ctx.device;
+        unsafe {
+            if self.queries != vk::QueryPool::null() {
+                device.destroy_query_pool(self.queries, None);
+            }
+            device.destroy_fence(self.fence, None);
+            device.destroy_command_pool(self.pool, None);
+        }
+    }
+}
+

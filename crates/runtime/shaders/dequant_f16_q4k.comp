@@ -1,0 +1,5 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// dequant_f16 for q4k weights; body in dequant_f16.glsl.
+#define QTYPE 12
+#include "dequant_f16.glsl"

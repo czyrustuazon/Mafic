@@ -1,0 +1,5 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// get_rows for q4k weights; body in get_rows.glsl.
+#define QTYPE 12
+#include "get_rows.glsl"

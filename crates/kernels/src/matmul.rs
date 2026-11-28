@@ -34,7 +34,7 @@ impl WeightType {
 }
 
 /// GEMV tunables: workgroup size (multiple of 32) and rows per subgroup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GemvConfig {
     pub wg_size: u32,
     pub rows: u32,
@@ -203,9 +203,10 @@ impl Default for Timing {
 }
 
 impl Timing {
-    /// One warm-up dispatch, then `runs` timed ones.
+    /// The protocol's 10 warm-up dispatches (clocks ramp; 1 is not enough on the 4090), then
+    /// `runs` timed ones.
     pub fn runs(runs: usize) -> Self {
-        Self { warmup: 1, runs }
+        Self { warmup: 10, runs }
     }
 }
 
