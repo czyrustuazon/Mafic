@@ -315,7 +315,8 @@ Copy to issues or `.task.md` as you go.
 - [x] M10 VRAM budget allocator (2026-11-28: MemoryTracker, VK_EXT_memory_budget, custom allocator)
 - [x] M11 block residency (2026-11-28: ResidencyPlan streams 9 expert layers from pinned host memory; 30B runs at a 16 GB cap)
 - [x] M12 copy/compute overlap (2026-11-28: transfer-queue copies + timeline semaphores, evenly spread streamed layers; 30B prefill at 16 GB 1196 → 2984 tok/s)
-- [ ] M13 wedge benchmark (needs multi-sequence batched decode first)
+- [x] Multi-sequence batched decode (2026-11-28: n_seq KV regions, prefill_multi / decode_batch, vulkan-llm-batched)
+- [ ] M13 wedge benchmark
 - [ ] M14–M16 Serve + reproduce + AMD
 - [ ] M17 GenAI baselines + napkin models → targets locked per modality
 - [ ] M18 op set v2 (conv, norms, non-causal flash attention, BF16/FP8)

@@ -1,9 +1,9 @@
 # Handoff — next session
 
 **Date scaffolded:** 2026-11-20  
-**Milestone status (2026-11-28):** **M0–M9 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** **M9 parity vs llama.cpp passes on both models.** Speed work done (decode 0.85× llama.cpp Vulkan). **M10 VRAM budget, M11 residency and M12 copy/compute overlap done** (30B under a 16 GB cap: prefill 2984 tok/s). Next: multi-sequence batched decode, then M13.
+**Milestone status (2026-11-28):** **M0–M9 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** **M9 parity vs llama.cpp passes on both models.** Speed work done (decode 0.85× llama.cpp Vulkan). **M10 VRAM budget, M11 residency and M12 copy/compute overlap done** (30B under a 16 GB cap: prefill 2984 tok/s). Multi-sequence batched decode done. Next: M13 levers (selective expert copies, f16 KV), then the M13 benchmark.
 
-## ▶ Resume here (2026-11-28, after M12)
+## ▶ Resume here (2026-11-28, after M12 + multi-sequence decode)
 
 **What runs now:**
 
@@ -58,7 +58,32 @@ cargo test --release --workspace                                 # all CPU-refer
 - **Correctness.** Parity 3/3 under the cap, validation-clean. `--no-coopmat --cpu` stays exact: 7968/7968 expert sets.
 - **Batch-1 decode at the cap: still 34 tok/s.** `vulkan-llm-roofline --pinned` measures shader reads of pinned memory at **13.8 GB/s** at best (the GEMV gets ~9.5), against 23.5 GB/s on the copy engine. A shader-side gather would reach ~45–50 tok/s at most. The better lever is a VRAM **hot-expert cache** for decode: the two slots (747 MiB) sit idle during decode. Use them as an LRU of (layer, expert) entries managed on the GPU, with the GEMV's expert ids remapped to cache entries. It's not on the M13 headline path.
 
-**Next: multi-sequence batched decode, then M13.** M13's headline includes batched decode at B=16–32 *independent sequences*, and the session is single-sequence. That needs per-sequence positions, KV regions and attention lengths: a `Batch` of (sequence, position) per row, KV cache `[seq][ctx]…`, and attention keyed by sequence. At B ≥ 8 the streamed layers take the copy path, so each step moves ~3.3 GiB over the copy engine (~143 ms); B=32 then gives ~224 tok/s (llama.cpp at the cap: CUDA 171, Vulkan 100). Beating the *best* llama.cpp batched number (CUDA 353 at B=16) needs larger B or the expert cache. Then run the M13 benchmark against llama.cpp's best partial-offload settings (sweep `-ncmoe`, threads, `-ub`).
+**Multi-sequence batched decode (done 2026-11-28).**
+- **Session.** `SessionConfig.n_seq` independent sequences, each with its own KV region (`[seq][ctx]` rows per layer).
+  - Rows carry a position and a KV base (a new `kv_base` input buffer), used by `qk_norm_rope`, `kv_store` and all attention kernels.
+  - API: `forward_seq(seq, tokens)`, `prefill_multi(&[(seq, prompt)])` (packs prompts into shared chunks, so streamed layers copy once per chunk) and `decode_batch(&[(seq, token)])`.
+  - Attention runs one split-KV dispatch when every row is its own sequence, else one query-block dispatch per sequence run. The LM head gathers the output rows; argmax is per row.
+- **Tool and tests.** `vulkan-llm-batched` mirrors `llama-batched-bench` (`--npp/--ntg/--npl`, `--vram-budget`). Its `--verify` mode passes: every batched sequence matches running it alone, 8B B=4/8/16 and 30B at the cap B=4/8/32, validation-clean. New op tests cover multi-sequence attention, KV store with bases, per-row argmax, and `qk_norm_rope` vs the separate ops (that test caught a swapped-argument bug).
+- **GEMM threshold 8 → 24 rows.** The batched GEMV beats the 64-row GEMM tile for 8–16 rows.
+- **Throughput,** 30B, npp 128 / ntg 128, tokens/s:
+
+| B | cap PP | cap TG | full PP | full TG | llama.cpp at cap TG (CUDA / Vulkan) | llama.cpp full TG (CUDA / Vulkan) |
+|---|---|---|---|---|---|---|
+| 1 | 680 | 28 | 1805 | 180 | 109 / 50 | 239 / 206 |
+| 8 | 2676 | 43 | 3884 | 337 | 289 / 175 | 885 / 431 |
+| 16 | 2682 | 84 | 3887 | 367 | 353 / 281 | 1271 / 373 |
+| 32 | 2675 | 170 | 3850 | 576 | 171 / 100 | 1871 / 483 |
+
+- **What limits it.**
+  - **Cap decode is copy-bound.** With 32 × 257-token KV, 12 expert layers stream. Each step copies them all (~4.5 GB, ~190 ms) regardless of B, so TG ≈ B / 0.19 s. We tie CUDA at B=32 and beat Vulkan 1.7×. We lose at B=8–16, which touch only ~40–60% of each layer's experts.
+  - **Full-VRAM batched decode** lacks a multi-column GEMV (llama.cpp's mmvq reads weights once for up to 8 columns).
+
+**Next: M13 levers, then the benchmark.**
+1. Copy only the experts a step routes to. The router ids are on the GPU, so either a host sync per streamed layer (then copy-engine regions) or a speculative prefetch of the previous step's set.
+2. f16 KV cache: halves 0.97 GiB, about 2 fewer streamed layers.
+3. Report larger B (64–128); streaming throughput scales with B while llama.cpp's CPU experts collapse.
+4. Multi-column GEMV for decode batches.
+5. Then sweep llama.cpp's best settings at the cap (`-ncmoe`, threads, `-ub`) and write M13.
 
 **Speed work (2026-11-28).** Decode: 30B 128 → **219 tok/s** (llama.cpp CUDA 252), 8B 90 → 142. Prefill (warm, 498 tokens): 30B 378 → 3329, 8B 256 → 2318. Details are in the RESULTS "Decode speed pass", "Prefill GEMM" and "Prefill attention + tensor cores" rows.
 1. ✓ Host overhead 2.3 → 0.15 ms/token: `Session::decode_greedy` records once and resubmits (positions are read from buffers), with GPU argmax and HOST_CACHED readback.
@@ -225,8 +250,8 @@ DONE         → M1 smoke, M1a validation, M2 dossier, M3 subgroup reduce + time
 DONE         → M2b wedge feasibility (4090), M13 scenario locked
 DONE         → M4 GEMM/GEMV (4090; 680M re-run pending)
 DONE         → M4a tune CLI, M4b loader, M5 roofline, M6 ops, M6a, M7 executor, M8 GGUF + tokenizer (4090)
-YOU ARE HERE → M12 done; multi-sequence batched decode
-Next gate    → multi-sequence decode → M13 wedge
+YOU ARE HERE → multi-sequence decode done; M13 levers + benchmark
+Next gate    → M13 wedge
 Critical     → M10–M12 residency → M13 VRAM wedge
 ```
 

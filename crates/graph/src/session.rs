@@ -24,8 +24,10 @@ use crate::model::{slot_offsets, Ffn, GateUp, Model, Weight};
 use vulkan_llm_kernels::quant::QType;
 
 pub struct SessionConfig {
-    /// KV cache length (max positions).
+    /// KV cache length per sequence (max positions).
     pub ctx_len: u32,
+    /// Independent sequences (each its own KV region): batched decode / multi-prompt prefill.
+    pub n_seq: u32,
     /// Max tokens per forward call; longer prompts are fed in chunks.
     pub max_batch: u32,
     /// Run prefill GEMMs on tensor cores (f16 inputs, f32 accumulate) when the device
@@ -35,7 +37,7 @@ pub struct SessionConfig {
 
 impl Default for SessionConfig {
     fn default() -> Self {
-        Self { ctx_len: 4096, max_batch: 512, coopmat: true }
+        Self { ctx_len: 4096, n_seq: 1, max_batch: 512, coopmat: true }
     }
 }
 
@@ -81,6 +83,8 @@ struct Graph<'a, 'm> {
     /// Host-visible inputs (written by the CPU before each submit).
     tokens: HostBuffer<'a>,
     positions: HostBuffer<'a>,
+    /// Per-row KV base row (sequence × ctx_len).
+    kv_base: HostBuffer<'a>,
     /// Host readback: full logits (only when requested) and the GPU argmax.
     logits_host: HostBuffer<'a>,
     next: HostBuffer<'a>,
@@ -103,15 +107,24 @@ pub struct Session<'a, 'm> {
     copyq: Option<CopyQueue<'a>>,
     csem: Timeline<'a>,
     /// Next position to fill.
+    /// Next position to fill in sequence 0 (single-sequence API).
     pub pos: u32,
+    seq_pos: Vec<u32>,
     /// GPU time of the last forward call, ns.
     pub last_gpu_ns: Option<f64>,
     /// Host-side breakdown of the last forward call, ms: (record, submit+wait, readback).
     pub last_host_ms: (f64, f64, f64),
 }
 
-/// Chunks of at least this many tokens take the GEMM (prefill) path.
-const GEMM_MIN_TOKENS: u32 = 8;
+/// Chunks of at least this many tokens take the GEMM (prefill) path. Below it the batched
+/// GEMV is faster (30B decode, full VRAM: B=8 342 vs 205 tok/s, B=16 373 vs 348; GEMM wins
+/// from ~B=24: B=32 582 vs 391), because 8–16 rows waste most of a 64-row GEMM tile.
+const GEMM_MIN_TOKENS: u32 = 24;
+
+/// GEMM threshold, overridable with VULKAN_LLM_GEMM_MIN for experiments.
+fn gemm_min_tokens() -> u32 {
+    std::env::var("VULKAN_LLM_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(GEMM_MIN_TOKENS)
+}
 
 fn f32_buf<'a>(ctx: &'a DeviceContext, floats: u64) -> Result<DeviceBuffer<'a>> {
     DeviceBuffer::new_class(ctx, floats.max(4) * 4, MemClass::Activations)
@@ -125,7 +138,7 @@ impl<'a, 'm> Session<'a, 'm> {
         let t = cfg.max_batch as u64;
         let slots = t * c.n_expert_used.max(1) as u64;
         let ffn_cols = (t * c.ffn as u64).max(slots * c.expert_ffn as u64);
-        let kv = 2 * c.n_layer as u64 * cfg.ctx_len as u64 * c.kv_dim() as u64 * 4;
+        let kv = 2 * c.n_layer as u64 * cfg.n_seq as u64 * cfg.ctx_len as u64 * c.kv_dim() as u64 * 4;
         let rope = cfg.ctx_len as u64 * c.head_dim as u64 / 2 * 8;
         let floats = t * c.dim as u64 * 2
             + t * c.q_dim() as u64 * 2
@@ -136,19 +149,21 @@ impl<'a, 'm> Session<'a, 'm> {
             + slots * c.dim as u64
             + 2 * slots
             + moe_group_words(slots as u32, c.n_expert.max(1))
-            + c.vocab as u64;
+            + c.vocab as u64 * cfg.n_seq as u64;
         kv + rope + floats * 4 + (64 << 20)
     }
 
     pub fn new(ctx: &'a DeviceContext, model: &'m Model<'a>, profiles: &KernelProfiles, cfg: SessionConfig) -> Result<Self> {
         let c = &model.cfg;
-        ensure!(cfg.max_batch >= 1 && cfg.ctx_len >= cfg.max_batch, "bad session config");
+        ensure!(cfg.max_batch >= 1 && cfg.ctx_len >= 1, "bad session config");
+        let n_seq = cfg.n_seq as usize;
         let t = cfg.max_batch as u64;
         let mut ops = Ops::with_profile(ctx, GemvConfigs::default(), profiles, &model.gemv_shapes())?;
         if !cfg.coopmat {
             ops.disable_coopmat();
         }
-        let kv_bytes = cfg.ctx_len as u64 * c.kv_dim() as u64 * 4;
+        ensure!(cfg.n_seq >= 1, "n_seq must be >= 1");
+        let kv_bytes = cfg.n_seq as u64 * cfg.ctx_len as u64 * c.kv_dim() as u64 * 4;
         let mut k_cache = Vec::with_capacity(c.n_layer as usize);
         let mut v_cache = Vec::with_capacity(c.n_layer as usize);
         for _ in 0..c.n_layer {
@@ -176,7 +191,7 @@ impl<'a, 'm> Session<'a, 'm> {
             expert_w: f32_buf(ctx, slots)?,
             groups: f32_buf(ctx, moe_group_words(slots as u32, c.n_expert.max(1)))?,
             h: f32_buf(ctx, t * c.dim as u64)?,
-            logits: f32_buf(ctx, c.vocab as u64)?,
+            logits: f32_buf(ctx, c.vocab as u64 * cfg.n_seq as u64)?,
         };
         let g = Graph {
             model,
@@ -187,8 +202,9 @@ impl<'a, 'm> Session<'a, 'm> {
             s,
             tokens: HostBuffer::zeroed(ctx, t * 4)?,
             positions: HostBuffer::zeroed(ctx, t * 4)?,
-            logits_host: HostBuffer::readback(ctx, c.vocab as u64 * 4)?,
-            next: HostBuffer::readback(ctx, 16)?,
+            kv_base: HostBuffer::zeroed(ctx, t * 4)?,
+            logits_host: HostBuffer::readback(ctx, c.vocab as u64 * 4 * cfg.n_seq as u64)?,
+            next: HostBuffer::readback(ctx, 16.max(4 * cfg.n_seq as u64))?,
             capture: None,
             cfg,
         };
@@ -203,6 +219,7 @@ impl<'a, 'm> Session<'a, 'm> {
             copyq: CopyQueue::new(ctx)?,
             csem: Timeline::new(ctx)?,
             pos: 0,
+            seq_pos: vec![0; n_seq],
             last_gpu_ns: None,
             last_host_ms: (0.0, 0.0, 0.0),
         })
@@ -237,8 +254,25 @@ impl<'a, 'm> Session<'a, 'm> {
         &cap.ids.as_slice::<u32>()[li * t * k..][..cap.t * k]
     }
 
+    /// Forget every sequence (positions back to 0; KV contents are overwritten as needed).
     pub fn reset(&mut self) {
+        self.seq_pos.iter_mut().for_each(|p| *p = 0);
         self.pos = 0;
+    }
+
+    /// Forget one sequence.
+    pub fn reset_seq(&mut self, seq: u32) {
+        self.seq_pos[seq as usize] = 0;
+        self.pos = self.seq_pos[0];
+    }
+
+    /// Next position to fill in `seq`.
+    pub fn seq_pos(&self, seq: u32) -> u32 {
+        self.seq_pos[seq as usize]
+    }
+
+    pub fn n_seq(&self) -> u32 {
+        self.g.cfg.n_seq
     }
 
     /// Whether prefill GEMMs run on tensor cores (f16 inputs).
@@ -246,94 +280,178 @@ impl<'a, 'm> Session<'a, 'm> {
         self.g.ops.uses_coopmat()
     }
 
+    /// KV positions per sequence.
     pub fn ctx_len(&self) -> u32 {
         self.g.cfg.ctx_len
     }
 
-    fn check_room(&self, n: usize) -> Result<()> {
-        ensure!(n > 0, "no tokens");
-        ensure!(
-            self.pos as usize + n <= self.g.cfg.ctx_len as usize,
-            "context full ({} + {n} > {})",
-            self.pos,
-            self.g.cfg.ctx_len
-        );
-        Ok(())
+    /// Feed `tokens` to sequence 0 and return the logits of the last one.
+    pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.forward_seq(0, tokens)
     }
 
-    /// Feed `tokens` (any length; chunked by `max_batch`) and return the logits of the
-    /// last one.
-    pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        self.check_room(tokens.len())?;
+    /// Feed `tokens` (any length; chunked by `max_batch`) to sequence `seq` and return the
+    /// logits of the last one.
+    pub fn forward_seq(&mut self, seq: u32, tokens: &[u32]) -> Result<Vec<f32>> {
+        ensure!(!tokens.is_empty(), "no tokens");
         let mut gpu_ns = 0.0;
         self.last_host_ms = (0.0, 0.0, 0.0);
-        let n_chunks = tokens.len().div_ceil(self.g.cfg.max_batch as usize);
-        for (i, chunk) in tokens.chunks(self.g.cfg.max_batch as usize).enumerate() {
-            let t0 = Instant::now();
-            self.g.write_inputs(chunk, self.pos);
-            self.arena.reset()?;
-            self.rec.begin()?;
-            // M12: streamed expert layers copy on the transfer queue, overlapped with compute.
-            let mut stream = match self.copyq.as_mut() {
-                Some(q) if !self.g.model.plan.streamed.is_empty() => {
-                    q.begin()?;
-                    Some(StreamJobs {
-                        copy_sem: q.timeline.sem,
-                        pbase: q.timeline.value,
-                        csem: self.csem.sem,
-                        cbase: self.csem.value,
-                        jobs: Vec::new(),
-                    })
-                }
-                _ => None,
-            };
-            self.g.record(&mut self.rec, &mut self.arena, chunk.len() as u32, i + 1 == n_chunks, stream.as_mut())?;
-            if let (Some(st), Some(q)) = (stream, self.copyq.as_mut()) {
-                for (j, regions) in st.jobs.iter().enumerate() {
-                    // Slot j % 2 was last read by job j - 2, in the segment that ended at
-                    // split j - 1 (compute value cbase + j).
-                    let wait = (j >= 2).then(|| (st.csem, st.cbase + j as u64));
-                    q.submit(regions, wait)?;
-                }
-                self.csem.value = st.cbase + st.jobs.len() as u64;
-            }
-            let t1 = Instant::now();
-            gpu_ns += self.rec.submit_wait()?.unwrap_or(0.0);
-            self.last_host_ms.0 += (t1 - t0).as_secs_f64() * 1e3;
-            self.last_host_ms.1 += t1.elapsed().as_secs_f64() * 1e3;
-            if let Some(cap) = self.g.capture.as_mut() {
-                cap.t = chunk.len();
-            }
-            self.pos += chunk.len() as u32;
+        for chunk in tokens.chunks(self.g.cfg.max_batch as usize) {
+            let rows: Vec<(u32, u32)> = chunk.iter().map(|&t| (seq, t)).collect();
+            gpu_ns += self.run_chunk(&rows, vec![chunk.len() as u32 - 1], true)?;
         }
         self.last_gpu_ns = Some(gpu_ns);
         let t = Instant::now();
-        let out = self.g.logits_host.as_slice::<f32>().to_vec();
+        let vocab = self.g.model.cfg.vocab as usize;
+        let out = self.g.logits_host.as_slice::<f32>()[..vocab].to_vec();
         self.last_host_ms.2 = t.elapsed().as_secs_f64() * 1e3;
         Ok(out)
     }
 
-    /// Feed one token and return the greedy next token (argmax on the GPU). Uses a command
-    /// buffer recorded on first use and resubmitted afterwards.
+    /// Prefill several sequences at once (prompts packed into shared chunks, so streamed
+    /// weights are copied once per chunk, not once per sequence). Returns each sequence's
+    /// greedy next token.
+    pub fn prefill_multi(&mut self, prompts: &[(u32, &[u32])]) -> Result<Vec<u32>> {
+        let mb = self.g.cfg.max_batch as usize;
+        // Attention runs one dispatch per sequence on row slices, so a sequence's first row in
+        // a chunk must sit at a storage-buffer-aligned offset of the positions buffer.
+        let align = (self.ctx.properties.limits.min_storage_buffer_offset_alignment as usize / 4).max(1);
+        let mut next = vec![0u32; prompts.len()];
+        let mut gpu_ns = 0.0;
+        let mut rows: Vec<(u32, u32)> = Vec::new();
+        let mut outs: Vec<(u32, usize)> = Vec::new(); // (row, prompt index)
+        let mut flush = |s: &mut Self, rows: &mut Vec<(u32, u32)>, outs: &mut Vec<(u32, usize)>| -> Result<()> {
+            if rows.is_empty() {
+                return Ok(());
+            }
+            gpu_ns += s.run_chunk(rows, outs.iter().map(|o| o.0).collect(), false)?;
+            let got = s.g.next.as_slice::<u32>();
+            for (i, &(_, p)) in outs.iter().enumerate() {
+                next[p] = got[i];
+            }
+            rows.clear();
+            outs.clear();
+            Ok(())
+        };
+        for (pi, &(seq, toks)) in prompts.iter().enumerate() {
+            ensure!(!toks.is_empty(), "empty prompt for sequence {seq}");
+            for (ci, piece) in toks.chunks(mb).enumerate() {
+                let start = rows.len().next_multiple_of(align);
+                if start + piece.len() > mb || outs.len() == self.g.cfg.n_seq as usize || start != rows.len() {
+                    flush(self, &mut rows, &mut outs)?;
+                }
+                rows.extend(piece.iter().map(|&t| (seq, t)));
+                if (ci + 1) * mb >= toks.len() {
+                    outs.push((rows.len() as u32 - 1, pi));
+                }
+            }
+        }
+        flush(self, &mut rows, &mut outs)?;
+        self.last_gpu_ns = Some(gpu_ns);
+        Ok(next)
+    }
+
+    /// One decode step for several sequences at once: `rows` = (sequence, token), each
+    /// sequence at most once. Returns the greedy next token per row.
+    pub fn decode_batch(&mut self, rows: &[(u32, u32)]) -> Result<Vec<u32>> {
+        ensure!(!rows.is_empty() && rows.len() <= self.g.cfg.max_batch as usize, "decode_batch: 1..=max_batch rows");
+        let mut seen = vec![false; self.g.cfg.n_seq as usize];
+        for &(s, _) in rows {
+            ensure!((s as usize) < seen.len() && !std::mem::replace(&mut seen[s as usize], true), "decode_batch: sequence {s} twice or out of range");
+        }
+        let gpu = self.run_chunk(rows, (0..rows.len() as u32).collect(), false)?;
+        self.last_gpu_ns = Some(gpu);
+        Ok(self.g.next.as_slice::<u32>()[..rows.len()].to_vec())
+    }
+
+    /// Record, submit and wait for one chunk of `rows` = (sequence, token); `out_rows` are
+    /// the rows whose logits / argmax are produced (into `logits_host` / `next`, in order).
+    fn run_chunk(&mut self, rows: &[(u32, u32)], out_rows: Vec<u32>, want_logits: bool) -> Result<f64> {
+        let t0 = Instant::now();
+        let lay = self.layout(rows, out_rows)?;
+        self.arena.reset()?;
+        self.rec.begin()?;
+        // M12: streamed expert layers copy on the transfer queue, overlapped with compute.
+        let mut stream = match self.copyq.as_mut() {
+            Some(q) if !self.g.model.plan.streamed.is_empty() => {
+                q.begin()?;
+                Some(StreamJobs { copy_sem: q.timeline.sem, pbase: q.timeline.value, csem: self.csem.sem, cbase: self.csem.value, jobs: Vec::new() })
+            }
+            _ => None,
+        };
+        self.g.record(&mut self.rec, &mut self.arena, &lay, want_logits, stream.as_mut())?;
+        if let (Some(st), Some(q)) = (stream, self.copyq.as_mut()) {
+            for (j, regions) in st.jobs.iter().enumerate() {
+                // Slot j % 2 was last read by job j - 2, in the segment that ended at
+                // split j - 1 (compute value cbase + j).
+                let wait = (j >= 2).then(|| (st.csem, st.cbase + j as u64));
+                q.submit(regions, wait)?;
+            }
+            self.csem.value = st.cbase + st.jobs.len() as u64;
+        }
+        let t1 = Instant::now();
+        let ns = self.rec.submit_wait()?.unwrap_or(0.0);
+        self.last_host_ms.0 += (t1 - t0).as_secs_f64() * 1e3;
+        self.last_host_ms.1 += t1.elapsed().as_secs_f64() * 1e3;
+        if let Some(cap) = self.g.capture.as_mut() {
+            cap.t = rows.len();
+        }
+        for &(s, _) in rows {
+            self.seq_pos[s as usize] += 1;
+        }
+        self.pos = self.seq_pos[0];
+        Ok(ns)
+    }
+
+    /// Positions, KV bases and per-sequence runs for `rows`; writes the input buffers.
+    fn layout(&mut self, rows: &[(u32, u32)], out_rows: Vec<u32>) -> Result<Layout> {
+        let (ctx_len, n_seq) = (self.g.cfg.ctx_len, self.g.cfg.n_seq);
+        ensure!(!rows.is_empty() && rows.len() <= self.g.cfg.max_batch as usize, "chunk of {} rows", rows.len());
+        ensure!(out_rows.len() <= n_seq.max(1) as usize, "more output rows than sequences");
+        let mut next = self.seq_pos.clone();
+        let (mut toks, mut pos, mut base) = (Vec::with_capacity(rows.len()), Vec::with_capacity(rows.len()), Vec::with_capacity(rows.len()));
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for (i, &(s, tok)) in rows.iter().enumerate() {
+            ensure!(s < n_seq, "sequence {s} out of range (n_seq {n_seq})");
+            let p = &mut next[s as usize];
+            ensure!(*p < ctx_len, "sequence {s}: context full ({ctx_len})");
+            toks.push(tok);
+            pos.push(*p);
+            base.push(s * ctx_len);
+            *p += 1;
+            match runs.last_mut() {
+                Some((start, len)) if rows[*start as usize].0 == s => *len += 1,
+                _ => runs.push((i as u32, 1)),
+            }
+        }
+        let n = rows.len();
+        self.g.tokens.bytes_mut()[..n * 4].copy_from_slice(bytemuck::cast_slice(&toks));
+        self.g.positions.bytes_mut()[..n * 4].copy_from_slice(bytemuck::cast_slice(&pos));
+        self.g.kv_base.bytes_mut()[..n * 4].copy_from_slice(bytemuck::cast_slice(&base));
+        Ok(Layout { t: n as u32, runs, out_rows })
+    }
+
+    /// Feed one token to sequence 0 and return the greedy next token (argmax on the GPU).
+    /// Uses a command buffer recorded on first use and resubmitted afterwards.
     pub fn decode_greedy(&mut self, token: u32) -> Result<u32> {
         if self.g.capture.is_some() {
             let l = self.forward(&[token])?;
             return Ok(argmax(&l));
         }
-        self.check_room(1)?;
         let t0 = Instant::now();
-        self.g.write_inputs(&[token], self.pos);
+        let lay = self.layout(&[(0, token)], vec![0])?;
         if !self.dec_ready {
             self.dec_arena.reset()?;
             self.dec_rec.begin_reusable()?;
-            self.g.record(&mut self.dec_rec, &mut self.dec_arena, 1, false, None)?;
+            self.g.record(&mut self.dec_rec, &mut self.dec_arena, &lay, false, None)?;
             self.dec_rec.end()?;
             self.dec_ready = true;
         }
         let t1 = Instant::now();
         self.last_gpu_ns = self.dec_rec.resubmit_wait()?;
         let t2 = Instant::now();
-        self.pos += 1;
+        self.seq_pos[0] += 1;
+        self.pos = self.seq_pos[0];
         let next = self.g.next.as_slice::<u32>()[0];
         self.last_host_ms = ((t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3);
         Ok(next)
@@ -356,7 +474,7 @@ impl<'a, 'm> Session<'a, 'm> {
         self.rec.profile_results()
     }
 
-    /// The GPU argmax of the last forward call's logits.
+    /// The GPU argmax of the last forward call's (first output row's) logits.
     pub fn last_argmax(&self) -> u32 {
         self.g.next.as_slice::<u32>()[0]
     }
@@ -366,16 +484,26 @@ impl<'a, 'm> Session<'a, 'm> {
     }
 }
 
-impl<'a> Graph<'a, '_> {
-    fn write_inputs(&mut self, tokens: &[u32], pos0: u32) {
-        self.tokens.bytes_mut()[..tokens.len() * 4].copy_from_slice(bytemuck::cast_slice(tokens));
-        let positions: Vec<u32> = (pos0..pos0 + tokens.len() as u32).collect();
-        self.positions.bytes_mut()[..positions.len() * 4].copy_from_slice(bytemuck::cast_slice(&positions));
-    }
+/// Rows of one forward chunk: `t` rows, contiguous runs of one sequence `(start, len)`, and
+/// the rows whose logits are produced.
+struct Layout {
+    t: u32,
+    runs: Vec<(u32, u32)>,
+    out_rows: Vec<u32>,
+}
 
+impl Layout {
+    /// Every row its own sequence (batched decode): attention in one split-KV dispatch.
+    fn one_row_per_seq(&self) -> bool {
+        self.runs.iter().all(|r| r.1 == 1)
+    }
+}
+
+impl<'a> Graph<'a, '_> {
     /// Record one forward pass over `t` tokens (inputs in `tokens` / `positions`). The
     /// recording does not depend on the positions' values, only on `t`.
-    fn record(&self, rec: &mut Recorder, ar: &mut DescriptorArena, t: u32, want_logits: bool, mut stream: Option<&mut StreamJobs>) -> Result<()> {
+    fn record(&self, rec: &mut Recorder, ar: &mut DescriptorArena, lay: &Layout, want_logits: bool, mut stream: Option<&mut StreamJobs>) -> Result<()> {
+        let t = lay.t;
         let c = &self.model.cfg;
         let (ops, s, m) = (&self.ops, &self.s, self.model);
         let cap = self.capture.as_ref();
@@ -383,7 +511,7 @@ impl<'a> Graph<'a, '_> {
         let f = 4u64;
         // Prefill chunks use the quantized GEMM (weights read once per tile of tokens);
         // short chunks and decode use the GEMV path with norms/SwiGLU fused into its input.
-        let gemm = t >= GEMM_MIN_TOKENS;
+        let gemm = t >= gemm_min_tokens();
         let act = |b: &DeviceBuffer, width: u32| b.slice(0, t as u64 * width as u64 * f);
         let x = act(&s.x, c.dim);
         let h = act(&s.h, c.dim);
@@ -392,6 +520,7 @@ impl<'a> Graph<'a, '_> {
         let vb = act(&s.v, c.kv_dim());
         let attn = act(&s.attn, c.q_dim());
         let pos = self.positions.slice(0, t as u64 * 4);
+        let kvb = self.kv_base.slice(0, t as u64 * 4);
         let tok = self.tokens.slice(0, t as u64 * 4);
 
         // Input of the projections after a norm: GEMV reads the residual and normalizes on
@@ -489,7 +618,7 @@ impl<'a> Graph<'a, '_> {
             let (kc, vc) = (self.k_cache[li].whole(), self.v_cache[li].whole());
             if c.head_dim <= 128 {
                 let (qn, kn) = (l.q_norm.range(), l.k_norm.range());
-                ops.qk_norm_rope(rec, ar, qb, kb, vb, qn, kn, self.rope.whole(), pos, kc, vc, t, c.n_head, c.n_kv_head, c.head_dim, c.eps)?;
+                ops.qk_norm_rope(rec, ar, qb, kb, vb, qn, kn, self.rope.whole(), pos, kc, vc, kvb, t, c.n_head, c.n_kv_head, c.head_dim, c.eps)?;
             } else {
                 ops.rms_norm(rec, ar, qb, l.q_norm.range(), qb, t * c.n_head, c.head_dim, c.eps)?;
                 ops.rms_norm(rec, ar, kb, l.k_norm.range(), kb, t * c.n_kv_head, c.head_dim, c.eps)?;
@@ -497,10 +626,22 @@ impl<'a> Graph<'a, '_> {
                 ops.rope(rec, ar, qb, pos, self.rope.whole(), t, c.n_head, c.head_dim)?;
                 ops.rope(rec, ar, kb, pos, self.rope.whole(), t, c.n_kv_head, c.head_dim)?;
                 rec.barrier();
-                ops.kv_store(rec, ar, kb, vb, kc, vc, pos, t, c.kv_dim())?;
+                ops.kv_store(rec, ar, kb, vb, kc, vc, pos, kvb, t, c.kv_dim())?;
             }
             rec.barrier();
-            ops.attention(rec, ar, qb, kc, vc, attn, s.scores.whole(), t, c.n_head, c.n_kv_head, c.head_dim, self.cfg.ctx_len, pos)?;
+            if lay.one_row_per_seq() {
+                // Batched decode (or one token): one split-KV dispatch over every row's own
+                // sequence region of the cache.
+                ops.attention(rec, ar, qb, kc, vc, attn, s.scores.whole(), t, c.n_head, c.n_kv_head, c.head_dim, self.cfg.ctx_len, pos, kvb, false)?;
+            } else {
+                // One dispatch per sequence run (the query-block kernel shares K/V tiles
+                // across the run's rows). Row slices must be offset-aligned (prefill_multi).
+                for &(r0, n) in &lay.runs {
+                    let rows = |b: &DeviceBuffer, w: u32| b.slice(r0 as u64 * w as u64 * f, n as u64 * w as u64 * f);
+                    let (p, kb0) = (self.positions.slice(r0 as u64 * 4, n as u64 * 4), self.kv_base.slice(r0 as u64 * 4, n as u64 * 4));
+                    ops.attention(rec, ar, rows(&s.q, c.q_dim()), kc, vc, rows(&s.attn, c.q_dim()), s.scores.whole(), n, c.n_head, c.n_kv_head, c.head_dim, self.cfg.ctx_len, p, kb0, true)?;
+                }
+            }
             rec.barrier();
             // Output projection with the residual add fused: x += Wo · attn.
             lin(rec, ar, W::of(&l.o), attn, XIn::Plain, x, true)?;
@@ -594,16 +735,34 @@ impl<'a> Graph<'a, '_> {
             }
         }
 
-        // LM head (output_norm fused) for the last token only, then GPU argmax.
-        let last = s.x.slice((t - 1) as u64 * c.dim as u64 * f, c.dim as u64 * f);
-        let logits = s.logits.whole();
-        let on = XIn::RmsNorm { weight: m.output_norm.range(), eps: c.eps };
+        // LM head (output_norm fused) for the output rows, then GPU argmax per row.
+        let rows_out = lay.out_rows.len() as u32;
         let o = &m.output;
-        ops.gemv_ex(rec, ar, o.q, o.range(), last, on, logits, None, o.n, o.k, 1, 1, false)?;
+        let logits = s.logits.slice(0, rows_out as u64 * c.vocab as u64 * f);
+        let on = XIn::RmsNorm { weight: m.output_norm.range(), eps: c.eps };
+        let row_len = c.dim as u64 * f;
+        if rows_out == 1 {
+            let last = s.x.slice(lay.out_rows[0] as u64 * row_len, row_len);
+            ops.gemv_ex(rec, ar, o.q, o.range(), last, on, logits, None, o.n, o.k, 1, 1, false)?;
+        } else {
+            // Gather the output rows into h, then one LM head over them (GEMM when many).
+            for (i, &r) in lay.out_rows.iter().enumerate() {
+                rec.copy(s.x.slice(r as u64 * row_len, row_len), s.h.slice(i as u64 * row_len, row_len), row_len);
+            }
+            rec.barrier();
+            let hr = s.h.slice(0, rows_out as u64 * row_len);
+            if rows_out >= gemm_min_tokens() {
+                ops.rms_norm(rec, ar, hr, m.output_norm.range(), hr, rows_out, c.dim, c.eps)?;
+                rec.barrier();
+                ops.gemm_q(rec, ar, o.q, o.range(), hr, logits, None, rows_out, o.n, o.k, 1, false)?;
+            } else {
+                ops.gemv_ex(rec, ar, o.q, o.range(), hr, on, logits, None, o.n, o.k, rows_out, 1, false)?;
+            }
+        }
         rec.barrier();
-        ops.argmax(rec, ar, logits, self.next.slice(0, 4), c.vocab)?;
+        ops.argmax(rec, ar, logits, self.next.slice(0, rows_out as u64 * 4), c.vocab, rows_out)?;
         if want_logits {
-            let len = c.vocab as u64 * f;
+            let len = rows_out as u64 * c.vocab as u64 * f;
             rec.copy(logits, self.logits_host.slice(0, len), len);
         }
         Ok(())

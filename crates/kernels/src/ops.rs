@@ -206,17 +206,17 @@ impl<'a> Ops<'a> {
             dequant: [dq("dequant_f16_q4k")?, dq("dequant_f16_q6k")?],
             rms_norm: row("rms_norm", 3, 8)?,
             rope: pipeline(ctx, "rope", 3, 8, &[], false, 64)?,
-            attention: row("attention", 6, 20)?,
-            attn_split: pipeline(ctx, "attn_split", 5, 16, &[], true, 128)?,
+            attention: row("attention", 7, 20)?,
+            attn_split: pipeline(ctx, "attn_split", 6, 16, &[], true, 128)?,
             attn_merge: pipeline(ctx, "attn_merge", 2, 4, &[], false, 128)?,
-            attn_prefill: pipeline(ctx, "attn_prefill", 5, 16, &[], false, 128)?,
+            attn_prefill: pipeline(ctx, "attn_prefill", 6, 16, &[], false, 128)?,
             moe_route: row("moe_route", 3, 12)?,
             swiglu: ew("swiglu", 3, 4)?,
             add: ew("add", 2, 4)?,
             moe_combine: ew("moe_combine", 3, 8)?,
-            kv_store: ew("kv_store", 5, 4)?,
+            kv_store: ew("kv_store", 6, 4)?,
             argmax: pipeline(ctx, "argmax", 2, 4, &[(0, ARGMAX_WG)], true, ARGMAX_WG)?,
-            qk_norm_rope: pipeline(ctx, "qk_norm_rope", 9, 16, &[], true, 64)?,
+            qk_norm_rope: pipeline(ctx, "qk_norm_rope", 10, 16, &[], true, 64)?,
             swiglu_fused: ew("swiglu_fused", 2, 8)?,
             gemm_q: [gq("gemm_q_f32")?, gq("gemm_q_q4k")?, gq("gemm_q_q6k")?],
             gemm_cm: if ctx.coopmat_f16 {
@@ -373,10 +373,12 @@ impl<'a> Ops<'a> {
         naive.max(split)
     }
 
-    /// Causal GQA attention for `tokens` queries at `positions` (u32 each; token t attends to
-    /// cache rows `0..=positions[t]`) over the KV cache (layout `[ctx][kv_heads][head_dim]`).
-    /// `scores` needs [`Self::attention_scratch_floats`] floats. head_dim 128 with ≤ 8 query
-    /// heads per KV head uses split-KV (flash-decoding) + merge; otherwise the naive kernel.
+    /// Causal GQA attention for `tokens` queries at `positions` (u32 each). Token t attends to
+    /// cache rows `kv_base[t] ..= kv_base[t] + positions[t]` (its sequence's region of a
+    /// `[rows][kv_heads][head_dim]` cache; single-sequence callers pass zeros). `scores` needs
+    /// [`Self::attention_scratch_floats`] floats. head_dim 128: ≥ ATTN_PREFILL_MIN tokens use
+    /// the query-block kernel when `single_seq` (all rows one sequence: they share K/V tiles;
+    /// it uses `kv_base[0]`); fewer use split-KV (any mix of sequences). Else the naive kernel.
     #[allow(clippy::too_many_arguments)]
     pub fn attention(
         &self,
@@ -393,15 +395,17 @@ impl<'a> Ops<'a> {
         head_dim: u32,
         ctx_len: u32,
         positions: BufferRange,
+        kv_base: BufferRange,
+        single_seq: bool,
     ) -> Result<()> {
         ensure!(head_dim <= 256, "attention: head_dim {head_dim} > 256");
         ensure!(heads % kv_heads == 0, "attention: heads {heads} not a multiple of kv_heads {kv_heads}");
-        ensure!(tokens <= ctx_len, "attention: more tokens than the context ({ctx_len})");
+
         let need = Self::attention_scratch_floats(tokens, heads, head_dim, ctx_len) * 4;
         ensure!(scores.range >= need, "attention: scores scratch {} B < {need} B", scores.range);
         let scale = 1.0 / (head_dim as f32).sqrt();
-        if head_dim == 128 && tokens >= ATTN_PREFILL_MIN {
-            let set = arena.bind(&self.attn_prefill, &[q, k_cache, v_cache, out, positions])?;
+        if head_dim == 128 && single_seq && tokens >= ATTN_PREFILL_MIN {
+            let set = arena.bind(&self.attn_prefill, &[q, k_cache, v_cache, out, positions, kv_base])?;
             return rec.dispatch(
                 &self.attn_prefill,
                 set,
@@ -410,7 +414,7 @@ impl<'a> Ops<'a> {
             );
         }
         if head_dim == 128 && heads / kv_heads <= 8 {
-            let set = arena.bind(&self.attn_split, &[q, k_cache, v_cache, scores, positions])?;
+            let set = arena.bind(&self.attn_split, &[q, k_cache, v_cache, scores, positions, kv_base])?;
             rec.dispatch(
                 &self.attn_split,
                 set,
@@ -421,7 +425,7 @@ impl<'a> Ops<'a> {
             let set = arena.bind(&self.attn_merge, &[scores, out])?;
             return rec.dispatch(&self.attn_merge, set, [tokens * heads, 1, 1], &push(&[ATTN_SPLITS]));
         }
-        let set = arena.bind(&self.attention, &[q, k_cache, v_cache, out, scores, positions])?;
+        let set = arena.bind(&self.attention, &[q, k_cache, v_cache, out, scores, positions, kv_base])?;
         rec.dispatch(
             &self.attention,
             set,
@@ -498,21 +502,22 @@ impl<'a> Ops<'a> {
         k_cache: BufferRange,
         v_cache: BufferRange,
         positions: BufferRange,
+        kv_base: BufferRange,
         tokens: u32,
         width: u32,
     ) -> Result<()> {
-        let set = arena.bind(&self.kv_store, &[k, v, k_cache, v_cache, positions])?;
+        let set = arena.bind(&self.kv_store, &[k, v, k_cache, v_cache, positions, kv_base])?;
         rec.dispatch(&self.kv_store, set, [width.div_ceil(EW_WG).max(1), tokens, 1], &push(&[width]))
     }
 
     /// `out[0]` = index of the largest of `x[0..n)` (ties → lowest index).
-    pub fn argmax(&self, rec: &mut Recorder, arena: &mut DescriptorArena, x: BufferRange, out: BufferRange, n: u32) -> Result<()> {
+    pub fn argmax(&self, rec: &mut Recorder, arena: &mut DescriptorArena, x: BufferRange, out: BufferRange, n: u32, rows: u32) -> Result<()> {
         let set = arena.bind(&self.argmax, &[x, out])?;
-        rec.dispatch(&self.argmax, set, [1, 1, 1], &push(&[n]))
+        rec.dispatch(&self.argmax, set, [1, rows.max(1), 1], &push(&[n]))
     }
 
     /// Fused attention prologue: per-head RMS norm (weights `qn` / `kn`) + NeoX RoPE on q
-    /// (in place) and k, with k and v stored into the caches at row `positions[t]`.
+    /// (in place) and k, with k and v stored into the caches at row `kv_base[t] + positions[t]`.
     /// Equivalent to rms_norm ×2 + rope ×2 + kv_store. Needs head_dim ≤ 128.
     #[allow(clippy::too_many_arguments)]
     pub fn qk_norm_rope(
@@ -528,6 +533,7 @@ impl<'a> Ops<'a> {
         positions: BufferRange,
         k_cache: BufferRange,
         v_cache: BufferRange,
+        kv_base: BufferRange,
         tokens: u32,
         heads: u32,
         kv_heads: u32,
@@ -535,7 +541,7 @@ impl<'a> Ops<'a> {
         eps: f32,
     ) -> Result<()> {
         ensure!(head_dim <= 128 && head_dim % 2 == 0, "qk_norm_rope: head_dim {head_dim} unsupported");
-        let set = arena.bind(&self.qk_norm_rope, &[q, k, v, qn, kn, rope, positions, k_cache, v_cache])?;
+        let set = arena.bind(&self.qk_norm_rope, &[q, k, v, qn, kn, rope, positions, k_cache, v_cache, kv_base])?;
         rec.dispatch(
             &self.qk_norm_rope,
             set,

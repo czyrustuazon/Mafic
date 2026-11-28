@@ -23,6 +23,8 @@ layout(set = 0, binding = 1) readonly buffer K { vec4 k4[]; };
 layout(set = 0, binding = 2) readonly buffer V { vec4 v4[]; };
 layout(set = 0, binding = 3) writeonly buffer O { vec4 o4[]; };
 layout(set = 0, binding = 4) readonly buffer Pos { uint pos[]; };
+// KV base of the dispatch's sequence (one sequence per dispatch: rows share K/V tiles).
+layout(set = 0, binding = 5) readonly buffer Base { uint kvbase[]; };
 
 layout(push_constant) uniform Push {
     uint n_tokens;
@@ -63,6 +65,7 @@ void main() {
     }
     barrier();
     const uint pmax = maxpos;
+    const uint base = kvbase[0];
 
     const uint row = tid / 8u, part = tid % 8u;
     float m = -1e30, l = 0.0;
@@ -77,8 +80,8 @@ void main() {
             const uint jj = i / D4, c = i % D4;
             const uint j = j0 + jj;
             const bool ok = j <= pmax;
-            ks[jj][c] = ok ? k4[(j * n_kv_heads + g) * D4 + c] : vec4(0.0);
-            vs[jj][c] = ok ? v4[(j * n_kv_heads + g) * D4 + c] : vec4(0.0);
+            ks[jj][c] = ok ? k4[((base + j) * n_kv_heads + g) * D4 + c] : vec4(0.0);
+            vs[jj][c] = ok ? v4[((base + j) * n_kv_heads + g) * D4 + c] : vec4(0.0);
         }
         barrier();
         for (uint i = tid; i < BQ * BKV; i += 128u) {

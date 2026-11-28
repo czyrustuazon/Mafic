@@ -24,6 +24,8 @@ layout(set = 0, binding = 1) readonly buffer K { vec4 k4[]; };
 layout(set = 0, binding = 2) readonly buffer V { vec4 v4[]; };
 layout(set = 0, binding = 3) writeonly buffer P { float part[]; };
 layout(set = 0, binding = 4) readonly buffer Pos { uint pos[]; };
+// Per-row KV base (cache row of position 0 of the row's sequence: seq × ctx).
+layout(set = 0, binding = 5) readonly buffer Base { uint kvbase[]; };
 
 layout(push_constant) uniform Push {
     uint n_heads;
@@ -41,6 +43,7 @@ void main() {
     const uint G = n_heads / n_kv_heads;
     const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID;
     const uint n_kv = pos[t] + 1u;
+    const uint base = kvbase[t];
     const uint chunk = (n_kv + splits - 1u) / splits;
     const uint j0 = s * chunk;
     const uint j1 = min(n_kv, j0 + chunk);
@@ -56,8 +59,8 @@ void main() {
     }
     const uint row4 = n_kv_heads * (D / 4u);
     for (uint j = j0 + sg; j < j1; j += NSG) {
-        const vec4 kv = k4[j * row4 + g * (D / 4u) + lane];
-        const vec4 vv = v4[j * row4 + g * (D / 4u) + lane];
+        const vec4 kv = k4[(base + j) * row4 + g * (D / 4u) + lane];
+        const vec4 vv = v4[(base + j) * row4 + g * (D / 4u) + lane];
         for (uint h = 0; h < MAXG; ++h) {
             if (h < G) {
                 const float sc = subgroupAdd(dot(qv[h], kv));

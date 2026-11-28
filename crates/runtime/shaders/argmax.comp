@@ -1,6 +1,7 @@
 #version 460
-// Greedy sampling on the GPU: out[0] = index of the largest of x[0..n) (ties → lowest
-// index, like the CPU argmax). One workgroup; the host reads 4 bytes instead of the logits.
+// Greedy sampling on the GPU: out[r] = index of the largest of x[r·n .. r·n+n) (ties → lowest
+// index, like the CPU argmax). One workgroup per row r (gl_WorkGroupID.y); the host reads
+// 4 bytes per row instead of the logits.
 
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -18,10 +19,11 @@ shared uint si[32];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.y;
     float best = -3.402823e38;
     uint idx = 0xffffffffu;
     for (uint i = tid; i < n; i += WG_SIZE) {
-        const float v = x[i];
+        const float v = x[row * n + i];
         if (v > best) { // strided ascending scan: first hit per thread is its lowest index
             best = v;
             idx = i;
@@ -43,6 +45,6 @@ void main() {
                 bi = si[s];
             }
         }
-        o[0] = bi;
+        o[row] = bi;
     }
 }

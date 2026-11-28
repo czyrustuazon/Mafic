@@ -218,23 +218,33 @@ fn attention_causal_gqa() {
     // 100..140 with G = 8, and 20 tokens from position 0 with G = 4.
     let prefill_a: Vec<u32> = (100..140).collect();
     let prefill_b: Vec<u32> = (0..20).collect();
-    let cases: [(usize, usize, usize, &[u32]); 5] = [
-        (8, 2, 128, &[200, 201, 202]),
-        (32, 4, 128, &[0, 37, 299]),
-        (8, 2, 64, &[200, 201, 202]),
-        (32, 4, 128, &prefill_a),
-        (8, 2, 128, &prefill_b),
+    // Multi-sequence (batched decode): 3 rows in 3 sequences of a 300-row-per-sequence cache
+    // (bases 0, 300, 600), through split-KV and through the naive kernel.
+    let z3 = [0u32; 3];
+    let z40 = [0u32; 40];
+    let z20 = [0u32; 20];
+    let multi = [0u32, 300, 600];
+    let cases: [(usize, usize, usize, &[u32], &[u32]); 7] = [
+        (8, 2, 128, &[200, 201, 202], &z3),
+        (32, 4, 128, &[0, 37, 299], &z3),
+        (8, 2, 64, &[200, 201, 202], &z3),
+        (32, 4, 128, &prefill_a, &z40),
+        (8, 2, 128, &prefill_b, &z20),
+        (32, 4, 128, &[10, 200, 37], &multi),
+        (8, 2, 64, &[10, 200, 37], &multi),
     ];
-    for (h, hkv, d, positions) in cases {
-        attention_case(&ctx, &sub, &ops, h, hkv, d, positions);
+    for (h, hkv, d, positions, bases) in cases {
+        attention_case(&ctx, &sub, &ops, h, hkv, d, positions, bases);
     }
 }
 
-fn attention_case(ctx: &DeviceContext, sub: &Submitter, ops: &Ops, h: usize, hkv: usize, d: usize, positions: &[u32]) {
+#[allow(clippy::too_many_arguments)]
+fn attention_case(ctx: &DeviceContext, sub: &Submitter, ops: &Ops, h: usize, hkv: usize, d: usize, positions: &[u32], bases: &[u32]) {
     let (t, ctx_len) = (positions.len(), 300usize);
+    let rows = ctx_len * 3; // room for 3 sequences
     let q = test_values(t * h * d, 11);
-    let kc = test_values(ctx_len * hkv * d, 12);
-    let vc = test_values(ctx_len * hkv * d, 13);
+    let kc = test_values(rows * hkv * d, 12);
+    let vc = test_values(rows * hkv * d, 13);
     let qb = upload_f32(ctx, sub, &q).unwrap();
     let kb = upload_f32(ctx, sub, &kc).unwrap();
     let vb = upload_f32(ctx, sub, &vc).unwrap();
@@ -242,22 +252,25 @@ fn attention_case(ctx: &DeviceContext, sub: &Submitter, ops: &Ops, h: usize, hkv
     let scratch = Ops::attention_scratch_floats(t as u32, h as u32, d as u32, ctx_len as u32);
     let scores = zeros(ctx, sub, scratch as usize).unwrap();
     let pb = upload_u32(ctx, sub, positions).unwrap();
+    let bb = upload_u32(ctx, sub, bases).unwrap();
+    let single = bases.iter().all(|&b| b == bases[0]);
     run(ctx, |rec, ar| {
         ops.attention(
             rec, ar, qb.whole(), kb.whole(), vb.whole(), out.whole(), scores.whole(),
-            t as u32, h as u32, hkv as u32, d as u32, ctx_len as u32, pb.whole(),
+            t as u32, h as u32, hkv as u32, d as u32, ctx_len as u32, pb.whole(), bb.whole(), single,
         )
     });
     let scale = 1.0 / (d as f64).sqrt();
     let mut want = vec![0f64; t * h * d];
     for ti in 0..t {
         let n_kv = positions[ti] as usize + 1;
+        let base = bases[ti] as usize;
         for hi in 0..h {
             let g = hi / (h / hkv);
             let qrow = &q[(ti * h + hi) * d..][..d];
             let s: Vec<f64> = (0..n_kv)
                 .map(|j| {
-                    let krow = &kc[(j * hkv + g) * d..][..d];
+                    let krow = &kc[((base + j) * hkv + g) * d..][..d];
                     qrow.iter().zip(krow).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>() * scale
                 })
                 .collect();
@@ -266,7 +279,7 @@ fn attention_case(ctx: &DeviceContext, sub: &Submitter, ops: &Ops, h: usize, hkv
             let l: f64 = e.iter().sum();
             for di in 0..d {
                 want[(ti * h + hi) * d + di] =
-                    (0..n_kv).map(|j| e[j] * vc[(j * hkv + g) * d + di] as f64).sum::<f64>() / l;
+                    (0..n_kv).map(|j| e[j] * vc[((base + j) * hkv + g) * d + di] as f64).sum::<f64>() / l;
             }
         }
     }
@@ -350,23 +363,25 @@ fn kv_store_scatter() {
     let Some(Env { ctx }) = env() else { return };
     let sub = Submitter::new(&ctx).unwrap();
     let ops = Ops::new(&ctx, GemvConfigs::default()).unwrap();
-    let (t, width, rows) = (3usize, 1024usize, 10usize);
+    let (t, width, rows) = (3usize, 1024usize, 20usize);
     let k = test_values(t * width, 21);
     let v = test_values(t * width, 22);
     let positions = [7u32, 2, 9];
+    let bases = [0u32, 10, 0]; // row 1 belongs to a second sequence at cache row 10
     let (kb, vb) = (upload_f32(&ctx, &sub, &k).unwrap(), upload_f32(&ctx, &sub, &v).unwrap());
     let pb = upload_u32(&ctx, &sub, &positions).unwrap();
+    let bb = upload_u32(&ctx, &sub, &bases).unwrap();
     let kc = upload_f32(&ctx, &sub, &vec![0.0; rows * width]).unwrap();
     let vc = upload_f32(&ctx, &sub, &vec![0.0; rows * width]).unwrap();
     run(&ctx, |rec, ar| {
-        ops.kv_store(rec, ar, kb.whole(), vb.whole(), kc.whole(), vc.whole(), pb.whole(), t as u32, width as u32)
+        ops.kv_store(rec, ar, kb.whole(), vb.whole(), kc.whole(), vc.whole(), pb.whole(), bb.whole(), t as u32, width as u32)
     });
     let (gk, gv) = (read_f32(&sub, &kc), read_f32(&sub, &vc));
     for (src, got) in [(&k, &gk), (&v, &gv)] {
         let mut want = vec![0f64; rows * width];
         for (ti, &p) in positions.iter().enumerate() {
             for i in 0..width {
-                want[p as usize * width + i] = src[ti * width + i] as f64;
+                want[(bases[ti] + p) as usize * width + i] = src[ti * width + i] as f64;
             }
         }
         assert_close(got, &want, 0.0, 0.0, "kv_store");
@@ -386,9 +401,20 @@ fn argmax_ties_lowest() {
         x[n - 1] = 50.0;
         let xb = upload_f32(&ctx, &sub, &x).unwrap();
         let out = upload_u32(&ctx, &sub, &[u32::MAX]).unwrap();
-        run(&ctx, |rec, ar| ops.argmax(rec, ar, xb.whole(), out.whole(), n as u32));
+        run(&ctx, |rec, ar| ops.argmax(rec, ar, xb.whole(), out.whole(), n as u32, 1));
         assert_eq!(read_u32(&sub, &out)[0], want);
     }
+    // Per-row argmax (batched decode): 3 rows with maxima planted at different indices.
+    let rows = 3usize;
+    let mut xs = test_values(rows * n, 32);
+    let wants = [17u32, 151_000, 4096];
+    for (r, &w) in wants.iter().enumerate() {
+        xs[r * n + w as usize] = 60.0;
+    }
+    let xb = upload_f32(&ctx, &sub, &xs).unwrap();
+    let out = upload_u32(&ctx, &sub, &[u32::MAX; 3]).unwrap();
+    run(&ctx, |rec, ar| ops.argmax(rec, ar, xb.whole(), out.whole(), n as u32, rows as u32));
+    assert_eq!(read_u32(&sub, &out), wants.to_vec());
 }
 
 #[test]
@@ -518,5 +544,46 @@ fn gemm_q_dense_and_grouped() {
             assert!(seen.iter().all(|&b| b));
         }
     }
+    }
+}
+
+#[test]
+fn qk_norm_rope_matches_separate_ops() {
+    let Some(Env { ctx }) = env() else { return };
+    let sub = Submitter::new(&ctx).unwrap();
+    let ops = Ops::new(&ctx, GemvConfigs::default()).unwrap();
+    let (t, h, hkv, d, rows, eps) = (3usize, 8usize, 2usize, 128usize, 64usize, 1e-6f32);
+    let q = test_values(t * h * d, 41);
+    let k = test_values(t * hkv * d, 42);
+    let v = test_values(t * hkv * d, 43);
+    let (qn, kn) = (test_values(d, 44), test_values(d, 45));
+    let positions = [5u32, 6, 3];
+    let bases = [0u32, 0, 32]; // row 2 in a second sequence
+    let table = rope_table(rows as u32, d as u32, 1e6);
+    let up = |v: &[f32]| upload_f32(&ctx, &sub, v).unwrap();
+    let (rope, pb, bb) =
+        (upload(&ctx, &sub, bytemuck::cast_slice(&table)).unwrap(), upload_u32(&ctx, &sub, &positions).unwrap(), upload_u32(&ctx, &sub, &bases).unwrap());
+    let (qnb, knb) = (up(&qn), up(&kn));
+    // Fused.
+    let (q1, k1, v1) = (up(&q), up(&k), up(&v));
+    let (kc1, vc1) = (up(&vec![0.0; rows * hkv * d]), up(&vec![0.0; rows * hkv * d]));
+    run(&ctx, |rec, ar| {
+        ops.qk_norm_rope(rec, ar, q1.whole(), k1.whole(), v1.whole(), qnb.whole(), knb.whole(), rope.whole(), pb.whole(), kc1.whole(), vc1.whole(), bb.whole(), t as u32, h as u32, hkv as u32, d as u32, eps)
+    });
+    // Separate ops.
+    let (q2, k2, v2) = (up(&q), up(&k), up(&v));
+    let (kc2, vc2) = (up(&vec![0.0; rows * hkv * d]), up(&vec![0.0; rows * hkv * d]));
+    run(&ctx, |rec, ar| {
+        ops.rms_norm(rec, ar, q2.whole(), qnb.whole(), q2.whole(), (t * h) as u32, d as u32, eps)?;
+        ops.rms_norm(rec, ar, k2.whole(), knb.whole(), k2.whole(), (t * hkv) as u32, d as u32, eps)?;
+        rec.barrier();
+        ops.rope(rec, ar, q2.whole(), pb.whole(), rope.whole(), t as u32, h as u32, d as u32)?;
+        ops.rope(rec, ar, k2.whole(), pb.whole(), rope.whole(), t as u32, hkv as u32, d as u32)?;
+        rec.barrier();
+        ops.kv_store(rec, ar, k2.whole(), v2.whole(), kc2.whole(), vc2.whole(), pb.whole(), bb.whole(), t as u32, (hkv * d) as u32)
+    });
+    for (a, b, what) in [(&q1, &q2, "q"), (&kc1, &kc2, "k cache"), (&vc1, &vc2, "v cache")] {
+        let want: Vec<f64> = read_f32(&sub, b).iter().map(|&x| x as f64).collect();
+        assert_close(&read_f32(&sub, a), &want, 1e-5, 1e-5, &format!("qk_norm_rope {what}"));
     }
 }

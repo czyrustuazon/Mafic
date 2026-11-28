@@ -2,7 +2,7 @@
 // Fused Qwen3 attention prologue (replaces QK-norm ×2, RoPE ×2 and the KV store):
 // one workgroup per (token, head) over n_heads query heads then n_kv_heads key heads.
 //   q head: q = rope(rms_norm(q) · qn)                      in place
-//   k head: kc[pos] = rope(rms_norm(k) · kn); vc[pos] = v   (cache rows at pos[t])
+//   k head: kc[row] = rope(rms_norm(k) · kn); vc[row] = v   (row = kvbase[t] + pos[t])
 // NeoX RoPE pairs element i with i + D/2; one thread per pair (head_dim ≤ 128).
 // cos/sin from the host f64 table rope[pos][D/2].
 
@@ -20,6 +20,8 @@ layout(set = 0, binding = 5) readonly buffer Table { vec2 cs[]; };
 layout(set = 0, binding = 6) readonly buffer Pos { uint pos[]; };
 layout(set = 0, binding = 7) writeonly buffer KC { float kc[]; };
 layout(set = 0, binding = 8) writeonly buffer VC { float vc[]; };
+// Per-row KV base (cache row of position 0 of the row's sequence: seq × ctx).
+layout(set = 0, binding = 9) readonly buffer Base { uint kvbase[]; };
 
 layout(push_constant) uniform Push {
     uint n_heads;
@@ -65,7 +67,7 @@ void main() {
             q[src + i] = ra;
             q[src + i + half_dim] = rb;
         } else {
-            const uint dst = (p * n_kv_heads + kh) * head_dim;
+            const uint dst = ((kvbase[t] + p) * n_kv_heads + kh) * head_dim;
             kc[dst + i] = ra;
             kc[dst + i + half_dim] = rb;
             vc[dst + i] = v[src + i];
