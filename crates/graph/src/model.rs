@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use vulkan_llm_gguf::{GgmlType, GgufFile, TensorInfo};
 use vulkan_llm_kernels::quant::{QType, QK};
-use vulkan_llm_runtime::{DeviceBuffer, DeviceContext, Submitter};
+use vulkan_llm_runtime::{DeviceBuffer, DeviceContext, MemClass, Submitter};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arch {
@@ -173,7 +173,7 @@ impl<'a> Loader<'a, '_> {
             self.max_alloc
         );
         // F32 vectors (norms) may be shorter than a block; pad allocations to 16 bytes.
-        let buf = DeviceBuffer::new(self.ctx, len.next_multiple_of(16))?;
+        let buf = DeviceBuffer::new_class(self.ctx, len.next_multiple_of(16), MemClass::Weights).with_context(|| format!("load {name}"))?;
         const CHUNK: u64 = 64 << 20;
         let mut tmp = vec![0u8; CHUNK.min(len) as usize];
         let mut off = 0;
@@ -200,7 +200,7 @@ impl<'a> Loader<'a, '_> {
         let n = tg.dims.get(1).copied().unwrap_or(1) as u32;
         let experts = tg.dims.get(2).copied().unwrap_or(1) as u32;
         let per = lg / experts as u64; // bytes of one expert's matrix
-        let buf = DeviceBuffer::new(self.ctx, (lg + lu).next_multiple_of(16))?;
+        let buf = DeviceBuffer::new_class(self.ctx, (lg + lu).next_multiple_of(16), MemClass::Weights).with_context(|| format!("load {gate} + {up}"))?;
         const CHUNK: u64 = 64 << 20;
         let mut tmp = vec![0u8; CHUNK.min(per) as usize];
         for e in 0..experts as u64 {
@@ -223,6 +223,17 @@ impl<'a> Loader<'a, '_> {
 impl<'a> Model<'a> {
     pub fn load(ctx: &'a DeviceContext, g: &GgufFile) -> Result<Self> {
         let cfg = ModelConfig::from_gguf(g)?;
+        // M10: fail before reading gigabytes if the weights cannot fit the VRAM budget.
+        let need: u64 = g.tensors.iter().filter_map(|t| t.bytes()).sum();
+        let free = ctx.memory.budget().saturating_sub(ctx.memory.used());
+        ensure!(
+            need <= free,
+            "model weights need {} but the VRAM budget has {} free ({}); streaming weights that \
+             do not fit is M11",
+            vulkan_llm_runtime::fmt_bytes(need),
+            vulkan_llm_runtime::fmt_bytes(free),
+            ctx.memory_report()
+        );
         let sub = Submitter::new(ctx)?;
         let mut l = Loader { ctx, sub: &sub, g, bytes: 0, max_alloc: ctx.max_memory_allocation_size() };
         let t0 = Instant::now();

@@ -4,6 +4,7 @@ use ash::{Device, Entry, Instance};
 use std::ffi::CStr;
 
 use crate::debug::{self, DebugConfig, DebugMessenger};
+use crate::memory::{fmt_bytes, parse_size, HeapStatus, MemoryTracker, VRAM_BUDGET_ENV};
 
 pub struct DeviceContext {
     pub entry: Entry,
@@ -22,6 +23,10 @@ pub struct DeviceContext {
     /// VK_KHR_cooperative_matrix enabled with an f16 × f16 → f32, 16×16×16, subgroup-scope
     /// configuration (tensor cores). Off with VULKAN_LLM_NO_COOPMAT=1.
     pub coopmat_f16: bool,
+    /// VK_EXT_memory_budget enabled (heap budget/usage queries).
+    pub memory_budget_ext: bool,
+    /// M10 VRAM accounting and budget for every device-local allocation.
+    pub memory: MemoryTracker,
     /// Present when `VULKAN_LLM_VALIDATION=1` and the validation layer is installed.
     debug_messenger: Option<DebugMessenger>,
 }
@@ -147,6 +152,11 @@ impl DeviceContext {
             features12 = features12.shader_float16(true).vulkan_memory_model(true).vulkan_memory_model_device_scope(true);
             device_exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
         }
+        // M10: VK_EXT_memory_budget for per-heap budget/usage (WDDM demotion checks).
+        let memory_budget_ext = has_device_extension(&instance, physical_device.handle, vk::EXT_MEMORY_BUDGET_NAME);
+        if memory_budget_ext {
+            device_exts.push(vk::EXT_MEMORY_BUDGET_NAME.as_ptr());
+        }
 
         let device = unsafe {
             let info = vk::DeviceCreateInfo::default()
@@ -172,7 +182,7 @@ impl DeviceContext {
 
         let summary = query_summary(&instance, physical_device.handle, &properties)?;
 
-        Ok(Self {
+        let mut this = Self {
             entry,
             instance,
             physical_device: physical_device.handle,
@@ -184,8 +194,106 @@ impl DeviceContext {
             properties,
             summary,
             coopmat_f16,
+            memory_budget_ext,
+            memory: MemoryTracker::new(u64::MAX),
             debug_messenger,
-        })
+        };
+        // Default budget: what the driver says this process can use now (no silent paging).
+        let budget = match std::env::var(VRAM_BUDGET_ENV) {
+            Ok(v) => parse_size(&v).with_context(|| format!("{VRAM_BUDGET_ENV}={v:?}"))?,
+            Err(_) => this.available_vram(),
+        };
+        this.memory = MemoryTracker::new(budget);
+        log::info!("VRAM budget {} (device-local heap {})", fmt_bytes(budget), fmt_bytes(this.device_local_heap().size));
+        Ok(this)
+    }
+
+    /// Per-heap size, and budget/usage when VK_EXT_memory_budget is available.
+    pub fn heap_status(&self) -> Vec<HeapStatus> {
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mem = unsafe {
+            if self.memory_budget_ext {
+                let mut m2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+                self.instance.get_physical_device_memory_properties2(self.physical_device, &mut m2);
+                m2.memory_properties
+            } else {
+                self.instance.get_physical_device_memory_properties(self.physical_device)
+            }
+        };
+        (0..mem.memory_heap_count as usize)
+            .map(|i| HeapStatus {
+                index: i as u32,
+                size: mem.memory_heaps[i].size,
+                device_local: mem.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL),
+                budget: self.memory_budget_ext.then(|| budget.heap_budget[i]),
+                usage: self.memory_budget_ext.then(|| budget.heap_usage[i]),
+            })
+            .collect()
+    }
+
+    /// The largest device-local heap (VRAM; on UMA the shared heap).
+    pub fn device_local_heap(&self) -> HeapStatus {
+        let heaps = self.heap_status();
+        heaps
+            .iter()
+            .filter(|h| h.device_local)
+            .max_by_key(|h| h.size)
+            .or_else(|| heaps.iter().max_by_key(|h| h.size))
+            .cloned()
+            .expect("device has no memory heaps")
+    }
+
+    /// Device-local memory this process can still allocate without overcommitting:
+    /// driver budget minus current usage, or 90% of the heap without VK_EXT_memory_budget.
+    pub fn available_vram(&self) -> u64 {
+        let h = self.device_local_heap();
+        match (h.budget, h.usage) {
+            (Some(b), Some(u)) => b.saturating_sub(u) + self.memory.used(),
+            _ => h.size / 10 * 9,
+        }
+    }
+
+    /// Error if the driver reports the device-local heap over its budget (the condition
+    /// under which WDDM starts demoting allocations to system memory). Call after loading
+    /// and around benchmarks.
+    pub fn memory_check(&self) -> Result<()> {
+        let h = self.device_local_heap();
+        if let (Some(b), Some(u)) = (h.budget, h.usage) {
+            if u > b {
+                bail!(
+                    "device-local heap over budget: driver usage {} > budget {} (ours: {}); \
+                     the OS may be paging VRAM to system memory",
+                    fmt_bytes(u),
+                    fmt_bytes(b),
+                    self.memory.breakdown()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// One line: our usage by class vs budget, and the driver's view of the VRAM heap.
+    pub fn memory_report(&self) -> String {
+        let h = self.device_local_heap();
+        let driver = match (h.usage, h.budget) {
+            (Some(u), Some(b)) => format!("driver heap usage {} / budget {} / size {}", fmt_bytes(u), fmt_bytes(b), fmt_bytes(h.size)),
+            _ => format!("heap size {} (no VK_EXT_memory_budget)", fmt_bytes(h.size)),
+        };
+        format!(
+            "VRAM: ours {} of budget {} (peak {}, {} allocations: {}); {driver}",
+            fmt_bytes(self.memory.used()),
+            fmt_bytes(self.memory.budget()),
+            fmt_bytes(self.memory.peak()),
+            self.memory.allocations(),
+            self.memory.breakdown()
+        )
+    }
+
+    /// Whether `memory_type_index` lives on a device-local heap (counts toward the budget).
+    pub(crate) fn memory_type_is_device_local(&self, memory_type_index: u32) -> bool {
+        let mem = unsafe { self.instance.get_physical_device_memory_properties(self.physical_device) };
+        let heap = mem.memory_types[memory_type_index as usize].heap_index as usize;
+        mem.memory_heaps[heap].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
     }
 
     /// Whether validation layers + messenger are active for this context.
@@ -446,4 +554,10 @@ fn probe_coopmat_f16(entry: &Entry, instance: &Instance, pdev: vk::PhysicalDevic
             && p.result_type == vk::ComponentTypeKHR::FLOAT32
             && p.scope == vk::ScopeKHR::SUBGROUP
     })
+}
+
+fn has_device_extension(instance: &Instance, pdev: vk::PhysicalDevice, name: &CStr) -> bool {
+    unsafe { instance.enumerate_device_extension_properties(pdev) }
+        .map(|exts| exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == name)))
+        .unwrap_or(false)
 }

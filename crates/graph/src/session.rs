@@ -16,7 +16,7 @@ use std::time::Instant;
 use vulkan_llm_kernels::ops::{moe_group_words, rope_table, GemvConfigs, Ops, XIn};
 use vulkan_llm_kernels::profile::KernelProfiles;
 use vulkan_llm_runtime::{
-    AsRange, BufferRange, DescriptorArena, DeviceBuffer, DeviceContext, HostBuffer, Recorder,
+    AsRange, BufferRange, DescriptorArena, DeviceBuffer, DeviceContext, HostBuffer, MemClass, Recorder,
     Submitter,
 };
 
@@ -108,7 +108,7 @@ pub struct Session<'a, 'm> {
 const GEMM_MIN_TOKENS: u32 = 8;
 
 fn f32_buf<'a>(ctx: &'a DeviceContext, floats: u64) -> Result<DeviceBuffer<'a>> {
-    DeviceBuffer::new(ctx, floats.max(4) * 4)
+    DeviceBuffer::new_class(ctx, floats.max(4) * 4, MemClass::Activations)
 }
 
 impl<'a, 'm> Session<'a, 'm> {
@@ -124,12 +124,12 @@ impl<'a, 'm> Session<'a, 'm> {
         let mut k_cache = Vec::with_capacity(c.n_layer as usize);
         let mut v_cache = Vec::with_capacity(c.n_layer as usize);
         for _ in 0..c.n_layer {
-            k_cache.push(DeviceBuffer::new(ctx, kv_bytes)?);
-            v_cache.push(DeviceBuffer::new(ctx, kv_bytes)?);
+            k_cache.push(DeviceBuffer::new_class(ctx, kv_bytes, MemClass::KvCache)?);
+            v_cache.push(DeviceBuffer::new_class(ctx, kv_bytes, MemClass::KvCache)?);
         }
         let sub = Submitter::new(ctx)?;
         let table = rope_table(cfg.ctx_len, c.head_dim, c.rope_base);
-        let rope = DeviceBuffer::new(ctx, (table.len() * 8) as u64)?;
+        let rope = DeviceBuffer::new_class(ctx, (table.len() * 8) as u64, MemClass::Activations)?;
         sub.upload(&rope, bytemuck::cast_slice(&table))?;
         let slots = t * c.n_expert_used.max(1) as u64;
         let ffn_cols = (t * c.ffn as u64).max(slots * c.expert_ffn as u64);

@@ -10,6 +10,7 @@ use ash::vk;
 use bytemuck::Pod;
 
 use crate::device::DeviceContext;
+use crate::memory::MemClass;
 use crate::spv::EmbeddedShader;
 
 // ---------------------------------------------------------------------------------------
@@ -26,6 +27,9 @@ pub struct HostBuffer<'a> {
     memory: vk::DeviceMemory,
     mapped: *mut u8,
     pub size: u64,
+    /// Host-visible memory in a device-local heap (ReBAR window) counts against the VRAM
+    /// budget as staging.
+    reserved: Option<(MemClass, u64)>,
 }
 
 impl<'a> HostBuffer<'a> {
@@ -65,6 +69,7 @@ impl<'a> HostBuffer<'a> {
             memory: vk::DeviceMemory::null(),
             mapped: std::ptr::null_mut(),
             size,
+            reserved: None,
         };
 
         let req = unsafe { device.get_buffer_memory_requirements(buffer) };
@@ -80,6 +85,10 @@ impl<'a> HostBuffer<'a> {
         } else {
             find_memory_type(ctx, req.memory_type_bits, base)?
         };
+        if ctx.memory_type_is_device_local(type_index) {
+            ctx.memory.reserve(MemClass::Staging, req.size, "host-visible VRAM (ReBAR) buffer")?;
+            this.reserved = Some((MemClass::Staging, req.size));
+        }
         this.memory = unsafe {
             device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
@@ -137,6 +146,9 @@ impl Drop for HostBuffer<'_> {
             }
             device.destroy_buffer(self.buffer, None);
         }
+        if let Some((class, bytes)) = self.reserved.take() {
+            self.ctx.memory.release(class, bytes);
+        }
     }
 }
 
@@ -162,10 +174,17 @@ pub struct DeviceBuffer<'a> {
     pub buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     pub size: u64,
+    /// Bytes reserved against the VRAM budget (released on drop).
+    reserved: Option<(MemClass, u64)>,
 }
 
 impl<'a> DeviceBuffer<'a> {
     pub fn new(ctx: &'a DeviceContext, size: u64) -> Result<Self> {
+        Self::new_class(ctx, size, MemClass::Other)
+    }
+
+    /// Allocate device-local memory accounted as `class` against the VRAM budget (M10).
+    pub fn new_class(ctx: &'a DeviceContext, size: u64, class: MemClass) -> Result<Self> {
         ensure!(size > 0, "zero-sized buffer");
         let device = &ctx.device;
         let buffer = unsafe {
@@ -186,6 +205,7 @@ impl<'a> DeviceBuffer<'a> {
             buffer,
             memory: vk::DeviceMemory::null(),
             size,
+            reserved: None,
         };
         let req = unsafe { device.get_buffer_memory_requirements(buffer) };
         // Prefer plain VRAM over the ReBAR (host-visible) window; UMA devices only have
@@ -196,6 +216,8 @@ impl<'a> DeviceBuffer<'a> {
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
             vk::MemoryPropertyFlags::HOST_VISIBLE,
         )?;
+        ctx.memory.reserve(class, req.size, &format!("{} buffer", class.label()))?;
+        this.reserved = Some((class, req.size));
         this.memory = unsafe {
             device
                 .allocate_memory(
@@ -228,6 +250,9 @@ impl Drop for DeviceBuffer<'_> {
                 device.free_memory(self.memory, None);
             }
             device.destroy_buffer(self.buffer, None);
+        }
+        if let Some((class, bytes)) = self.reserved.take() {
+            self.ctx.memory.release(class, bytes);
         }
     }
 }

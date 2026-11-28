@@ -1,9 +1,9 @@
 # Handoff — next session
 
 **Date scaffolded:** 2026-11-20  
-**Milestone status (2026-11-28):** **M0–M9 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** **M9 parity vs llama.cpp passes on both models.** Now: decode/prefill speed work, then M10.
+**Milestone status (2026-11-28):** **M0–M9 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** **M9 parity vs llama.cpp passes on both models.** Speed work done (decode 0.85× llama.cpp Vulkan). **M10 VRAM budget done.** Next: M11 block residency.
 
-## ▶ Resume here (2026-11-28, after M9)
+## ▶ Resume here (2026-11-28, after M10)
 
 **What runs now:**
 
@@ -36,6 +36,16 @@ cargo test --release --workspace                                 # all CPU-refer
 - **vs llama.cpp**: within 0.31–1.12× of llama.cpp's own CUDA-vs-CPU spread; every top-1 flip is a near-tie.
 - Strict free-running 64-token identity isn't achievable against llama.cpp: its activations are quantized. See PLAN change 10.
 - Results are in RESULTS.
+
+**M10 VRAM budget (done 2026-11-28).** `vulkan_llm_runtime::memory`:
+- **Accounting.** Every `DeviceBuffer` (and any host-visible buffer that lands in the ReBAR window) reserves its size against `ctx.memory` (`MemoryTracker`) before `vkAllocateMemory`, tagged by `MemClass`: weights, kv, activations, staging, other. Drop releases it.
+- **Over budget = error.** The message carries a per-class breakdown, so there is never a silent OOM. `Model::load` checks the total weight size first and fails in 0.2 s, not after reading 16 GB.
+- **Budget source.** `VULKAN_LLM_VRAM_BUDGET=16G`, `vulkan-llm-run --vram-budget 16G`, or `ctx.memory.set_budget`. The default is what `VK_EXT_memory_budget` reports as available at startup (now enabled on the device).
+- **Overcommit check.** `ctx.memory_check()` errors if the driver's heap usage exceeds its budget (the WDDM demotion condition). It runs after session setup and after `--bench`. `ctx.memory_report()` prints our usage vs the driver's.
+- **Accuracy.** Our accounting matches the driver within 0.02 GiB (8B: 6.17 vs 6.19 GiB; 30B: 18.38 vs 18.39 GiB).
+- **Allocator: custom, not `gpu-allocator`.** There are few large allocations (about 640 for the 30B), and M11 needs a fixed-size slot pool.
+
+**Next: M11 block residency** for the 30B under `--vram-budget 16G`. Keep attention, router, norms, embeddings, lm_head and as many expert layers as fit resident. The remaining expert tensors (`ffn_{gate_up,down}_exps`, ~345 MiB per layer) live in pinned host memory and stream through a fixed pool of VRAM slots. A cost model picks the resident set; the graph order is static, so it can prefetch rather than use LRU. M12 then overlaps the copies (dedicated transfer queue, timeline semaphores).
 
 **Speed work (2026-11-28).** Decode: 30B 128 → **219 tok/s** (llama.cpp CUDA 252), 8B 90 → 142. Prefill (warm, 498 tokens): 30B 378 → 3329, 8B 256 → 2318. Details are in the RESULTS "Decode speed pass", "Prefill GEMM" and "Prefill attention + tensor cores" rows.
 1. ✓ Host overhead 2.3 → 0.15 ms/token: `Session::decode_greedy` records once and resubmits (positions are read from buffers), with GPU argmax and HOST_CACHED readback.
@@ -202,8 +212,8 @@ DONE         → M1 smoke, M1a validation, M2 dossier, M3 subgroup reduce + time
 DONE         → M2b wedge feasibility (4090), M13 scenario locked
 DONE         → M4 GEMM/GEMV (4090; 680M re-run pending)
 DONE         → M4a tune CLI, M4b loader, M5 roofline, M6 ops, M6a, M7 executor, M8 GGUF + tokenizer (4090)
-YOU ARE HERE → M9 done; decode/prefill speed work
-Next gate    → M10 budget allocator
+YOU ARE HERE → M10 done; M11 block residency
+Next gate    → M11 residency → M12 overlap → M13 wedge
 Critical     → M10–M12 residency → M13 VRAM wedge
 ```
 

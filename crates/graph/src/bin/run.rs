@@ -26,6 +26,7 @@ fn main() -> Result<()> {
     let mut tuned = true;
     let mut profile = false;
     let mut bench = 0usize;
+    let mut vram_budget: Option<u64> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
@@ -41,10 +42,11 @@ fn main() -> Result<()> {
             "--no-tuned" => tuned = false,
             "--profile" => profile = true,
             "--bench" => bench = value()?.parse()?,
+            "--vram-budget" => vram_budget = Some(vulkan_llm_runtime::parse_size(&value()?)?),
             "-h" | "--help" => {
                 println!(
                     "usage: vulkan-llm-run --model <file.gguf> [--prompt <text>] [--chat] [-n N] \
-                     [--ctx LEN] [--batch N] [--ids] [--top K] [--no-tuned] [--profile] [--bench N]"
+                     [--ctx LEN] [--batch N] [--ids] [--top K] [--no-tuned] [--profile] [--bench N] [--vram-budget SIZE]"
                 );
                 return Ok(());
             }
@@ -73,6 +75,9 @@ fn main() -> Result<()> {
     }
 
     let ctx = DeviceContext::bootstrap()?;
+    if let Some(b) = vram_budget {
+        ctx.memory.set_budget(b)?;
+    }
     let profiles = if tuned { KernelProfiles::load_for(&ctx)? } else { KernelProfiles::empty() };
     let t_load = Instant::now();
     let model = Model::load(&ctx, &gguf)?;
@@ -92,6 +97,8 @@ fn main() -> Result<()> {
     );
     let session_max_batch = cfg.max_batch as usize;
     let mut session = Session::new(&ctx, &model, &profiles, cfg)?;
+    eprintln!("{}", ctx.memory_report());
+    ctx.memory_check()?;
     if bench > 0 {
         // Prefill benchmark like llama-bench: one warm-up (the GPU idles at low clocks while
         // the model loads), then `bench` timed runs from position 0; report the median.
@@ -116,6 +123,8 @@ fn main() -> Result<()> {
             ids.len() as f64 / w,
             ids.len() as f64 / g
         );
+        // A benchmark is invalid if the driver went over its VRAM budget (WDDM paging).
+        ctx.memory_check()?;
         session.reset();
     }
     if profile && ids.len() > 1 {

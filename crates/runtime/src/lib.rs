@@ -7,12 +7,14 @@ mod exec;
 mod device;
 mod dossier;
 mod harness;
+pub mod memory;
 mod reduce;
 pub mod spv;
 
 pub use debug::{validation_issue_count, validation_requested, VALIDATION_ENV};
 pub use exec::{AsRange, BufferRange, DescriptorArena, Pipeline, Recorder};
 pub use device::{DeviceContext, PhysicalDeviceSummary, TransferQueue};
+pub use memory::{fmt_bytes, parse_size, HeapStatus, MemClass, MemoryTracker, VRAM_BUDGET_ENV};
 pub use dossier::{DeviceDossier, DOSSIER_SCHEMA_VERSION};
 pub use bandwidth::{run_copy_bandwidth, BandwidthReport, CopyResult, Direction};
 pub use compute::{ComputeKernel, DeviceBuffer, GpuBuffer, HostBuffer, KernelDesc, Submitter};
