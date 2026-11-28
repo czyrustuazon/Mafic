@@ -3,5 +3,13 @@ name = "vulkan-llm-kernels"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "vulkan-llm-matmul"
+path = "src/bin/matmul.rs"
+
 [dependencies]
 anyhow.workspace = true
+bytemuck.workspace = true
+env_logger.workspace = true
+log.workspace = true
+vulkan-llm-runtime = { path = "../runtime" }

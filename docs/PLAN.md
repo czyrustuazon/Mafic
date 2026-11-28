@@ -253,7 +253,8 @@ Copy to issues or `.task.md` as you go.
 - [x] M2 dossier (680M 2026-11-27; 4090 re-run pending)
 - [x] M2b wedge feasibility → M13 scenario locked (2026-11-28; CUDA baseline. Vulkan llama.cpp re-run still owed)
 - [x] M3 subgroup-32 reduction + GPU timestamps + GLSL toolchain (680M 2026-11-27; 4090 re-run pending)
-- [ ] M4–M5 GEMM/GEMV + autotune v1
+- [x] M4 GEMM/GEMV, FP16/FP32, spec-constant tiles (4090 2026-11-28; 680M re-run pending)
+- [ ] M4a–M5 autotune v1 + profile loader + roofline
 - [ ] M6–M9 Kernel MVP + GGUF decode
 - [ ] M10–M13 Residency wedge benchmark
 - [ ] M14–M16 Serve + reproduce + AMD

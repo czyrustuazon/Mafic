@@ -36,7 +36,11 @@ impl<'a> HostBuffer<'a> {
             device.create_buffer(
                 &vk::BufferCreateInfo::default()
                     .size(size)
-                    .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+                    .usage(
+                        vk::BufferUsageFlags::STORAGE_BUFFER
+                            | vk::BufferUsageFlags::TRANSFER_SRC
+                            | vk::BufferUsageFlags::TRANSFER_DST,
+                    )
                     .sharing_mode(vk::SharingMode::EXCLUSIVE),
                 None,
             )?
@@ -114,6 +118,119 @@ impl Drop for HostBuffer<'_> {
             device.destroy_buffer(self.buffer, None);
         }
     }
+}
+
+/// Anything a kernel can bind as a storage buffer.
+pub trait GpuBuffer {
+    fn handle(&self) -> vk::Buffer;
+    fn size(&self) -> u64;
+}
+
+impl GpuBuffer for HostBuffer<'_> {
+    fn handle(&self) -> vk::Buffer {
+        self.buffer
+    }
+    fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+/// Device-local storage buffer (VRAM on a discrete GPU). Not mappable: fill it with
+/// [`Submitter::upload`] and read it with [`Submitter::download`].
+pub struct DeviceBuffer<'a> {
+    ctx: &'a DeviceContext,
+    pub buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    pub size: u64,
+}
+
+impl<'a> DeviceBuffer<'a> {
+    pub fn new(ctx: &'a DeviceContext, size: u64) -> Result<Self> {
+        ensure!(size > 0, "zero-sized buffer");
+        let device = &ctx.device;
+        let buffer = unsafe {
+            device.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(
+                        vk::BufferUsageFlags::STORAGE_BUFFER
+                            | vk::BufferUsageFlags::TRANSFER_SRC
+                            | vk::BufferUsageFlags::TRANSFER_DST,
+                    )
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )?
+        };
+        let mut this = Self {
+            ctx,
+            buffer,
+            memory: vk::DeviceMemory::null(),
+            size,
+        };
+        let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+        // Prefer plain VRAM over the ReBAR (host-visible) window; UMA devices only have
+        // host-visible device-local types, which is fine.
+        let type_index = find_memory_type_avoiding(
+            ctx,
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::HOST_VISIBLE,
+        )?;
+        this.memory = unsafe {
+            device
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(type_index),
+                    None,
+                )
+                .with_context(|| format!("allocate {size} bytes of device-local memory"))?
+        };
+        unsafe { device.bind_buffer_memory(buffer, this.memory, 0)? };
+        Ok(this)
+    }
+}
+
+impl GpuBuffer for DeviceBuffer<'_> {
+    fn handle(&self) -> vk::Buffer {
+        self.buffer
+    }
+    fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+impl Drop for DeviceBuffer<'_> {
+    fn drop(&mut self) {
+        let device = &self.ctx.device;
+        unsafe {
+            if self.memory != vk::DeviceMemory::null() {
+                device.free_memory(self.memory, None);
+            }
+            device.destroy_buffer(self.buffer, None);
+        }
+    }
+}
+
+/// First memory type with `wanted`, preferring ones without `avoid`.
+fn find_memory_type_avoiding(
+    ctx: &DeviceContext,
+    type_bits: u32,
+    wanted: vk::MemoryPropertyFlags,
+    avoid: vk::MemoryPropertyFlags,
+) -> Result<u32> {
+    let props = unsafe {
+        ctx.instance
+            .get_physical_device_memory_properties(ctx.physical_device)
+    };
+    let ok = |i: u32| {
+        type_bits & (1 << i) != 0
+            && props.memory_types[i as usize].property_flags.contains(wanted)
+    };
+    (0..props.memory_type_count)
+        .find(|&i| ok(i) && !props.memory_types[i as usize].property_flags.intersects(avoid))
+        .or_else(|| (0..props.memory_type_count).find(|&i| ok(i)))
+        .with_context(|| format!("no memory type with {wanted:?}"))
 }
 
 fn find_memory_type(
@@ -284,7 +401,7 @@ impl<'a> ComputeKernel<'a> {
     }
 
     /// Point bindings `0..n` at `buffers` (whole range each).
-    pub fn bind(&self, buffers: &[&HostBuffer]) -> Result<()> {
+    pub fn bind(&self, buffers: &[&dyn GpuBuffer]) -> Result<()> {
         ensure!(
             buffers.len() as u32 == self.storage_buffers,
             "kernel expects {} buffers, got {}",
@@ -295,7 +412,7 @@ impl<'a> ComputeKernel<'a> {
             .iter()
             .map(|b| {
                 vk::DescriptorBufferInfo::default()
-                    .buffer(b.buffer)
+                    .buffer(b.handle())
                     .offset(0)
                     .range(vk::WHOLE_SIZE)
             })
@@ -471,11 +588,15 @@ impl<'a> Submitter<'a> {
                 self.queries,
                 1,
             );
+            // Make shader writes visible to the host and to later submissions (download
+            // copies, the next dispatch).
             let to_host = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                 .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-                .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::HOST | vk::PipelineStageFlags2::ALL_COMMANDS,
+                )
+                .dst_access_mask(vk::AccessFlags2::HOST_READ | vk::AccessFlags2::MEMORY_READ)];
             device.cmd_pipeline_barrier2(
                 cmd,
                 &vk::DependencyInfo::default().memory_barriers(&to_host),
@@ -504,6 +625,81 @@ impl<'a> Submitter<'a> {
                 self.ctx.properties.limits.timestamp_period,
             ))
         }
+    }
+}
+
+impl<'a> Submitter<'a> {
+    /// Record `record` into the command buffer, submit it, and wait.
+    fn run_once(&self, record: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<()> {
+        let device = &self.ctx.device;
+        let cmd = self.cmd;
+        unsafe {
+            device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+            device.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            record(device, cmd);
+            device.end_command_buffer(cmd)?;
+            let cmds = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+            device.queue_submit2(
+                self.ctx.compute_queue,
+                &[vk::SubmitInfo2::default().command_buffer_infos(&cmds)],
+                self.fence,
+            )?;
+            device.wait_for_fences(&[self.fence], true, u64::MAX)?;
+            device.reset_fences(&[self.fence])?;
+        }
+        Ok(())
+    }
+
+    /// Copy `data` into the start of `dst` through a temporary host-visible staging buffer.
+    /// Later compute dispatches see the data.
+    pub fn upload(&self, dst: &dyn GpuBuffer, data: &[u8]) -> Result<()> {
+        ensure!(
+            data.len() as u64 <= dst.size(),
+            "upload of {} bytes into a {}-byte buffer",
+            data.len(),
+            dst.size()
+        );
+        if data.is_empty() {
+            return Ok(());
+        }
+        let mut staging = HostBuffer::new(self.ctx, data.len() as u64)?;
+        staging.bytes_mut().copy_from_slice(data);
+        let (src, dst, size) = (staging.buffer, dst.handle(), data.len() as u64);
+        self.run_once(|device, cmd| unsafe {
+            device.cmd_copy_buffer(cmd, src, dst, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size }]);
+            let to_shader = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)];
+            device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&to_shader));
+        })
+    }
+
+    /// Read the whole of `src` back to the host through a staging buffer.
+    pub fn download(&self, src: &dyn GpuBuffer) -> Result<Vec<u8>> {
+        let staging = HostBuffer::new(self.ctx, src.size())?;
+        let (from, to, size) = (src.handle(), staging.buffer, src.size());
+        self.run_once(|device, cmd| unsafe {
+            let from_shader = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+            device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&from_shader));
+            device.cmd_copy_buffer(cmd, from, to, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size }]);
+            let to_host = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+            device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&to_host));
+        })?;
+        Ok(staging.bytes().to_vec())
     }
 }
 

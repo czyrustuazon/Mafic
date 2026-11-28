@@ -1,3 +1,10 @@
-//! Kernel metadata and dispatch builders (M6). Stub.
+//! Kernel host code: dispatch builders, CPU references and test shapes.
+//!
+//! The GLSL lives in `crates/runtime/shaders` (one build script compiles and embeds all
+//! SPIR-V); this crate picks variants, fills specialization constants and checks results.
 
-pub const KERNELS_STUB: &str = "vulkan-llm-kernels";
+pub mod matmul;
+pub mod reference;
+pub mod shapes;
+
+pub use matmul::{run_gemm, run_gemv, Check, GemmConfig, GemvConfig, MatmulRun, WeightType};

@@ -1,0 +1,5 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// gemv with f16 weights; body in gemv.glsl.
+#define W_F16 1
+#include "gemv.glsl"

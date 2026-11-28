@@ -1,9 +1,19 @@
 # Handoff — next session
 
 **Date scaffolded:** 2026-11-20  
-**Milestone status (2026-11-28):** **M0/M1a, M2, M3 closed on both boxes. M2b closed on the 4090; the M13 scenario is locked.** Next on the critical path: **M4 GEMM/GEMV** (either box).
+**Milestone status (2026-11-28):** **M0/M1a, M2, M3 closed on both boxes. M2b closed on the 4090; the M13 scenario is locked. M4 (GEMM + GEMV) closed on the 4090; 680M re-run pending.** Next on the critical path: **M4a autotune CLI**.
 
-## ▶ Resume here (2026-11-28)
+## ▶ Resume here (2026-11-28, after M4)
+
+**M4 done on the 4090** (details in [§6](#6-m4--m4a--gemmgemv--autotune-critical-path) and RESULTS):
+
+- Run: `cargo run --release -p vulkan-llm-kernels --bin vulkan-llm-matmul -- [--kernel gemv|gemm|all] [--wtype f16|f32|all] [--runs K] [--m 512] [--wg N --rows R] [--tile BM,BN,BK,TM,TN] [--skip-lm-head]`. Test: `cargo test --release -p vulkan-llm-kernels` (use `--release`: the CPU references are slow in debug).
+- All Qwen3-30B-A3B shapes match the CPU (f16 + f32 weights, two configs each, ragged edges); validation-clean.
+- GEMV f16 lm_head: **970 GB/s from DRAM (~96% of peak)**, so the "GEMV ≥70% of DRAM BW" exit gate is met on large shapes. GEMM scalar FP32: 12–21 TFLOP/s depending on tile. The best tile varies by shape, which is M4a's job.
+
+**Next:** M4a: `vulkan-llm-tune -- --kernel gemm|gemv --grid small` sweeps `GemmConfig`/`GemvConfig` (≤200 configs) over the `shapes::QWEN3_30B_A3B` set, writes `profiles/autotune/<device>.json` keyed by fingerprint + `spv_hash`. Then re-run M4 on the 680M (32 KiB shared limit: the default GEMM tile uses 8 KiB, fine).
+
+### M2b summary (2026-11-28)
 
 M2b is done (Dr Light pause over). Everything is in [RESULTS](../profiling/RESULTS.md) and PLAN:
 
@@ -11,10 +21,10 @@ M2b is done (Dr Light pause over). Everything is in [RESULTS](../profiling/RESUL
 - **M13 locked** ([PLAN M13](PLAN.md#phase-3--residency-wedge-months-610)): Qwen3-30B-A3B under 16 GB, prefill + batched-decode (B=16–32) throughput; expert streaming/caching over the copy engine. Targets ≥1.5× prefill and ≥1.3× the best batched decode. Batch-1 isn't the headline.
 - Plan change (tests use Qwen 30B) is applied: [PLAN § Test models](PLAN.md#test-models). M4 GEMV tests use the Qwen3 shapes listed there.
 
-**Next, in order:**
+**Still open from M2b:**
 
-1. **M4**: FP16/FP32 tiled GEMM + M=1 GEMV in `crates/kernels`, checked against the CPU at the Qwen3-30B-A3B shapes. On the 4090, add device-local buffers + staging first (`HostBuffer` reads over PCIe there, see the reduce numbers).
-2. **Owed (not blocking M4):** re-run the M2b llama.cpp sweep with a **Vulkan** llama.cpp build (like-for-like baseline; only the CUDA build exists locally, in `C:\Users\Zepse\Documents\Blossom\Brains\runtime\`). Same commands:
+1. ~~M4~~ ✓ (see above).
+2. **Owed (not blocking M4a):** re-run the M2b llama.cpp sweep with a **Vulkan** llama.cpp build (like-for-like baseline; only the CUDA build exists locally, in `C:\Users\Zepse\Documents\Blossom\Brains\runtime\`). Same commands:
    ```bash
    llama-bench.exe -m <model> -ngl 99 -ncmoe 0,4,7,10,14,48 -p 512 -n 128 -r 2 -o md
    llama-batched-bench.exe -m <model> -ngl 99 -ncmoe 10 -c 16384 -npp 128 -ntg 128 -npl 1,8,16,32
@@ -44,7 +54,9 @@ M2b is done (Dr Light pause over). Everything is in [RESULTS](../profiling/RESUL
 | M1 compute smoke | `cargo run -p vulkan-llm-runtime --bin vulkan-llm-smoke` |
 | Vector-add shader | [crates/runtime/shaders/vector_add.wgsl](../crates/runtime/shaders/vector_add.wgsl), built by naga in `build.rs` (`vector_add.comp` is an unused GLSL reference) |
 | Strategy docs | [VISION.md](../VISION.md), [PLAN.md](PLAN.md), [strategy/](strategy/) |
-| Stubs | `tune`, `graph`, `kernels`, `gguf`, `serve` crates |
+| M2b PCIe probe | `cargo run --release -p vulkan-llm-runtime --bin vulkan-llm-pcie` |
+| M4 kernels | GLSL in [crates/runtime/shaders/](../crates/runtime/shaders/) (`gemv.glsl`, `gemm.glsl` + `*_f16.comp` / `*_f32.comp` variant wrappers); host code, CPU references and Qwen3 shapes in [crates/kernels/](../crates/kernels/); bench bin `vulkan-llm-matmul` |
+| Stubs | `tune`, `graph`, `gguf`, `serve` crates |
 
 ## Immediate next steps (in order)
 
@@ -100,7 +112,14 @@ Run: `cargo run -p vulkan-llm-runtime --bin vulkan-llm-reduce -- [--n N] [--wg 6
 
 M4 doesn't depend on M2b's answer (M2b picks the M13 scenario for Phase 3), so start it on the 680M and do M2b at the 4090 when convenient. Build on `compute.rs` (`HostBuffer`, `ComputeKernel`, `Submitter`); tiles go in spec constants; respect the 680M's 32 KiB shared memory and 2 GiB buffer cap. Bandwidth reference on the 680M: ~72 GB/s (RESULTS, M3 row).
 
-- [ ] `kernels` crate: FP16/FP32 tiled GEMM **and** a matrix-vector (M=1) kernel; tiles via specialization constants.
+- [x] `kernels` crate: FP16/FP32 tiled GEMM **and** a matrix-vector (M=1) kernel; tiles via specialization constants (4090, 2026-11-28; 680M re-run pending).
+  - Weights are N×K row-major (GGUF layout); activations/outputs f32, f32 accumulation. f16 weights are unpacked in-shader with `unpackHalf2x16`, so no `shaderFloat16`/16-bit-storage features are needed.
+  - GEMV: one 32-lane subgroup per `rows` rows, vec4 loads, `subgroupAdd`; needs K % 4 == 0. Spec constants: `wg_size`, `rows`.
+  - GEMM: C = A·Bᵀ, BM×BN×BK shared tiles, TM×TN per thread, any M/N/K. Spec constants: BM, BN, BK, TM, TN (+ derived WG size).
+  - Runtime additions: `DeviceBuffer` (device-local), `GpuBuffer` trait (`ComputeKernel::bind` takes `&[&dyn GpuBuffer]`), `Submitter::upload/download` (staged).
+  - Test data are multiples of 1/256 (exact in f16), so f16 and f32 variants see identical numbers. Tolerance: 4·√K·ε·Σ|a·b|.
+  - GEMV timing rotates ≥256 MiB of weight copies so numbers come from DRAM, not the 72 MiB L2.
+  - Perf levers for M4a/M5: GEMM shared-store bank conflicts (K-major tiles, no padding), scalar loads, too few workgroups for small N (router/KV: split-K), small GEMVs latency-bound (fuse/batch in M6/M7). Open question: f32 lm_head GEMV only 466 GB/s vs 970 for f16.
 - [ ] `tune` crate gets a `[[bin]]`: `cargo run -p vulkan-llm-tune -- --kernel gemm --grid small` → `profiles/autotune/<device>.json`.
 - [ ] Loader in `runtime` picks profile by device fingerprint ([strategy/autotuning.md](strategy/autotuning.md)).
 
@@ -116,8 +135,9 @@ Do **not** start GGUF or paging until **M4b** (loader reads autotune DB) works.
 ```text
 DONE         → M1 smoke, M1a validation, M2 dossier, M3 subgroup reduce + timers (680M)
 DONE         → M2b wedge feasibility (4090), M13 scenario locked
-YOU ARE HERE → M4 GEMM/GEMV
-Next gate    → M4 GEMM/GEMV → M4a tune CLI
+DONE         → M4 GEMM/GEMV (4090; 680M re-run pending)
+YOU ARE HERE → M4a tune CLI
+Next gate    → M4a tune CLI → M4b profile loader
 Critical     → M4b profile loader → M6–M9 decode → M10–M12 residency → M13 VRAM wedge
 ```
 
@@ -129,7 +149,7 @@ Full checklist: [PLAN.md](PLAN.md#milestone-checklist)
 - **Timestamps:** M1 only has wall clock; timestamp queries land in **M3** (autotune at M4a depends on them).
 - **Device setup:** one queue on the first compute family plus one on the first dedicated transfer family (`DeviceContext::transfer`, M2b). Requires Vulkan 1.3 features + `hostQueryReset`. M12 still needs timeline semaphores and queue-ownership transfers (the M2b probe uses CONCURRENT buffers).
 - **Smoke resource cleanup:** `harness.rs` (M1 smoke) still hand-rolls Vulkan objects and leaks them on early-return errors. New code uses the RAII types in `compute.rs`; port the smoke when touched.
-- **Host-visible buffers only:** `HostBuffer` is host-visible/coherent. Fine on the iGPU; discrete-GPU kernels need device-local + staging (M4+).
+- **Buffers:** `DeviceBuffer` + staged `Submitter::upload/download` exist (M4). `subgroup_reduce` still uses `HostBuffer` (hence PCIe-bound on the 4090). `bandwidth.rs` keeps its own `RawBuffer`; fold it into `compute.rs` when touched. One allocation per buffer: fine until weights load (M8), then `gpu-allocator` or a sub-allocator.
 - **Dossier needs Vulkan 1.3:** it goes through `DeviceContext::bootstrap`, which now refuses pre-1.3 devices. Split instance/device setup if you ever need to dossier an old GPU.
 - **No CI yet:** add `scripts/check_perf.ps1` when the GEMM golden exists.
 - **WGSL vs GLSL:** M1 uses `vector_add.wgsl` (naga). From M3 on, kernels are **GLSL via glslc**: naga can't emit specialization constants, cooperative matrix, or integer dot product.
@@ -172,11 +192,11 @@ Solo standalone runtime: **autotuned Vulkan LLM inference** with **PCIe residenc
 
 **At the mini PC (680M):**
 
-1. Start M4: FP16/FP32 tiled GEMM + M=1 GEMV in `crates/kernels`, checked against the CPU, tiles via spec constants.
+1. Re-run M4 there: `cargo test --release -p vulkan-llm-kernels` and `vulkan-llm-matmul` (with `VULKAN_LLM_VALIDATION=1` once); add a RESULTS row. The f32 lm_head weights are 1.24 GB, under the 680M's 2 GiB buffer cap.
 
 **At the 4090 desktop:**
 
-1. ~~Dossier, validated reduce + tests, PCIe probe~~ ✓ (2026-11-27).
-2. M2b ✓. Owed: Vulkan llama.cpp re-run (see [Resume here](#-resume-here-2026-11-28)). Then M4 work as above.
+1. ~~Dossier, validated reduce + tests, PCIe probe~~ ✓ (2026-11-27). ~~M2b~~ ✓, ~~M4~~ ✓ (2026-11-28).
+2. **M4a** autotune CLI (see [Resume here](#-resume-here-2026-11-28-after-m4)). Owed: Vulkan llama.cpp re-run.
 
 Note: `git fetch` over SSH failed from this box on 2026-11-27 (access rights), so push from somewhere that has the key.

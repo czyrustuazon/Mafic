@@ -589,6 +589,10 @@ name = "vulkan-llm-kernels"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "bytemuck",
+ "env_logger",
+ "log",
+ "vulkan-llm-runtime",
 ]
 
 [[package]]
