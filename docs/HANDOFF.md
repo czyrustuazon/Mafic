@@ -1,9 +1,9 @@
 # Handoff — next session
 
 **Date scaffolded:** 2026-11-20  
-**Milestone status (2026-11-28):** **M0–M9 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** **M9 parity vs llama.cpp passes on both models.** Speed work done (decode 0.85× llama.cpp Vulkan). **M10 VRAM budget and M11 residency done** (30B runs under a 16 GB cap). Next: M12 copy/compute overlap.
+**Milestone status (2026-11-28):** **M0–M9 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** **M9 parity vs llama.cpp passes on both models.** Speed work done (decode 0.85× llama.cpp Vulkan). **M10 VRAM budget, M11 residency and M12 copy/compute overlap done** (30B under a 16 GB cap: prefill 2984 tok/s). Next: multi-sequence batched decode, then M13.
 
-## ▶ Resume here (2026-11-28, after M11)
+## ▶ Resume here (2026-11-28, after M12)
 
 **What runs now:**
 
@@ -51,10 +51,14 @@ cargo test --release --workspace                                 # all CPU-refer
 - **Correctness.** Parity 3/3 under the cap; the numbers are identical to uncapped. Exact vs the CPU reference with `--no-coopmat --cpu --vram-budget 16G`: 7968/7968 expert sets, logits within 1e-4.
 - **Speed at the cap.** Prefill (498 tok, warm) **1196 tok/s** (llama.cpp Vulkan at `-ncmoe 10` ~850–920, CUDA ~1670). The copies are 275 ms of a 416 ms chunk (~12 GB/s on the compute queue). Batch-1 decode is **34 tok/s**, since zero-copy shader reads of pinned memory reach only ~9.5 GB/s (llama.cpp Vulkan 50, CUDA 109).
 
-**Next: M12 copy/compute overlap.**
-1. Copies on the dedicated transfer queue (23.5 GB/s) with timeline semaphores. Layer N+1's experts fill slot (N+1)%2 while layer N computes. The command buffer splits at streamed layers, or uses queue-family ownership transfers.
-2. Batch-1 decode: gather only the routed experts into VRAM at copy-engine speed instead of slow zero-copy reads. That's either a GPU-side gather kernel with wide loads, or the copy engine driven by router ids (needs a sync point). Measure the zero-copy read rate of a pure streaming shader first, to see if 9.5 GB/s is the access pattern or the bus.
-3. M13 prerequisite: **multi-sequence batched decode** (B = 16–32 independent sequences: per-sequence positions and KV, attention over each sequence's own cache). The session is single-sequence today, and M13's headline measures batched decode.
+**M12 copy/compute overlap (done 2026-11-28).**
+- **Mechanism.** Streamed expert layers copy into the two VRAM slots on the **dedicated transfer queue** (`CopyQueue`, ~23.5 GB/s) instead of the compute queue. The compute command buffer splits at each streamed layer (`Recorder::split`). Segment i waits on the copy timeline for its layer, and copy job i waits on the compute timeline for the segment that last read its slot. Slots and pinned buffers are CONCURRENT between the two queue families; timeline semaphores are now a required feature.
+- **Plan change.** `ResidencyPlan` now spreads the streamed layers evenly (e.g. 2, 8, 13, …, 45), so each copy has several layers of compute to hide behind.
+- **Prefill at the 16 GB cap: 1196 → 2984 tok/s** (498 tokens, warm), 90% of uncapped (3329). Serially it would be ~150 ms compute + ~143 ms copy; the measured chunk is 167 ms. That's 1.8× llama.cpp CUDA (~1670) and ~3.3× Vulkan (~900) at the same cap, above M13's ≥1.5× prefill target.
+- **Correctness.** Parity 3/3 under the cap, validation-clean. `--no-coopmat --cpu` stays exact: 7968/7968 expert sets.
+- **Batch-1 decode at the cap: still 34 tok/s.** `vulkan-llm-roofline --pinned` measures shader reads of pinned memory at **13.8 GB/s** at best (the GEMV gets ~9.5), against 23.5 GB/s on the copy engine. A shader-side gather would reach ~45–50 tok/s at most. The better lever is a VRAM **hot-expert cache** for decode: the two slots (747 MiB) sit idle during decode. Use them as an LRU of (layer, expert) entries managed on the GPU, with the GEMV's expert ids remapped to cache entries. It's not on the M13 headline path.
+
+**Next: multi-sequence batched decode, then M13.** M13's headline includes batched decode at B=16–32 *independent sequences*, and the session is single-sequence. That needs per-sequence positions, KV regions and attention lengths: a `Batch` of (sequence, position) per row, KV cache `[seq][ctx]…`, and attention keyed by sequence. At B ≥ 8 the streamed layers take the copy path, so each step moves ~3.3 GiB over the copy engine (~143 ms); B=32 then gives ~224 tok/s (llama.cpp at the cap: CUDA 171, Vulkan 100). Beating the *best* llama.cpp batched number (CUDA 353 at B=16) needs larger B or the expert cache. Then run the M13 benchmark against llama.cpp's best partial-offload settings (sweep `-ncmoe`, threads, `-ub`).
 
 **Speed work (2026-11-28).** Decode: 30B 128 → **219 tok/s** (llama.cpp CUDA 252), 8B 90 → 142. Prefill (warm, 498 tokens): 30B 378 → 3329, 8B 256 → 2318. Details are in the RESULTS "Decode speed pass", "Prefill GEMM" and "Prefill attention + tensor cores" rows.
 1. ✓ Host overhead 2.3 → 0.15 ms/token: `Session::decode_greedy` records once and resubmits (positions are read from buffers), with GPU argmax and HOST_CACHED readback.
@@ -221,8 +225,8 @@ DONE         → M1 smoke, M1a validation, M2 dossier, M3 subgroup reduce + time
 DONE         → M2b wedge feasibility (4090), M13 scenario locked
 DONE         → M4 GEMM/GEMV (4090; 680M re-run pending)
 DONE         → M4a tune CLI, M4b loader, M5 roofline, M6 ops, M6a, M7 executor, M8 GGUF + tokenizer (4090)
-YOU ARE HERE → M11 done; M12 copy/compute overlap
-Next gate    → M12 overlap → (multi-sequence decode) → M13 wedge
+YOU ARE HERE → M12 done; multi-sequence batched decode
+Next gate    → multi-sequence decode → M13 wedge
 Critical     → M10–M12 residency → M13 VRAM wedge
 ```
 

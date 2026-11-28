@@ -6,7 +6,7 @@
 
 use anyhow::{bail, Context, Result};
 use vulkan_llm_kernels::profile::KernelProfiles;
-use vulkan_llm_kernels::roofline::{measure_peaks, place};
+use vulkan_llm_kernels::roofline::{measure_peaks, measure_pinned_read_bandwidth, place};
 use vulkan_llm_kernels::shapes::{PREFILL_M, QWEN3_30B_A3B};
 use vulkan_llm_kernels::{run_gemm, run_gemv, Check, WeightType};
 use vulkan_llm_runtime::DeviceContext;
@@ -20,6 +20,7 @@ fn main() -> Result<()> {
         let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
         match arg.as_str() {
             "--runs" => runs = value()?.parse()?,
+            "--pinned" => {}
             "--wtype" => {
                 wtypes = match value()?.as_str() {
                     "f16" => vec![WeightType::F16],
@@ -38,6 +39,12 @@ fn main() -> Result<()> {
 
     let ctx = DeviceContext::bootstrap()?;
     let profiles = KernelProfiles::load_for(&ctx)?;
+    if std::env::args().any(|a| a == "--pinned") {
+        // M12: compute-shader reads of pinned system memory over PCIe (256 MiB).
+        let bw = measure_pinned_read_bandwidth(&ctx, 256 << 20, 20)?;
+        println!("pinned host read (shader, PCIe): {bw:.1} GB/s");
+        return Ok(());
+    }
     let peaks = measure_peaks(&ctx)?;
     println!("vulkan-llm M5 roofline — {}", ctx.device_name().to_string_lossy());
     println!(

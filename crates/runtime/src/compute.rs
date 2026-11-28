@@ -64,6 +64,8 @@ impl<'a> HostBuffer<'a> {
     fn with_kind(ctx: &'a DeviceContext, size: u64, kind: HostKind) -> Result<Self> {
         ensure!(size > 0, "zero-sized buffer");
         let device = &ctx.device;
+        // Pinned (streamed-weight) buffers are read by the copy engine and the compute queue.
+        let share = sharing(ctx, kind == HostKind::Pinned);
         let buffer = unsafe {
             device.create_buffer(
                 &vk::BufferCreateInfo::default()
@@ -73,7 +75,8 @@ impl<'a> HostBuffer<'a> {
                             | vk::BufferUsageFlags::TRANSFER_SRC
                             | vk::BufferUsageFlags::TRANSFER_DST,
                     )
-                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    .sharing_mode(share.0)
+                    .queue_family_indices(&share.1),
                 None,
             )?
         };
@@ -210,6 +213,17 @@ impl<'a> DeviceBuffer<'a> {
 
     /// Allocate device-local memory accounted as `class` against the VRAM budget (M10).
     pub fn new_class(ctx: &'a DeviceContext, size: u64, class: MemClass) -> Result<Self> {
+        Self::create(ctx, size, class, false)
+    }
+
+    /// Like [`Self::new_class`] but usable by both the compute and the transfer queue
+    /// without ownership transfers (M12 streamed-expert slots).
+    pub fn new_shared(ctx: &'a DeviceContext, size: u64, class: MemClass) -> Result<Self> {
+        Self::create(ctx, size, class, true)
+    }
+
+    fn create(ctx: &'a DeviceContext, size: u64, class: MemClass, concurrent: bool) -> Result<Self> {
+        let share = sharing(ctx, concurrent);
         ensure!(size > 0, "zero-sized buffer");
         let device = &ctx.device;
         let buffer = unsafe {
@@ -221,7 +235,8 @@ impl<'a> DeviceBuffer<'a> {
                             | vk::BufferUsageFlags::TRANSFER_SRC
                             | vk::BufferUsageFlags::TRANSFER_DST,
                     )
-                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    .sharing_mode(share.0)
+                    .queue_family_indices(&share.1),
                 None,
             )?
         };
@@ -815,5 +830,16 @@ mod tests {
         // 36-bit counter wrapping from near-max to 5.
         let max = (1u64 << 36) - 1;
         assert_eq!(ticks_to_ns([max - 4, 5], 36, 1.0), 10.0);
+    }
+}
+
+/// Sharing mode for a buffer: CONCURRENT between the compute and (distinct) transfer queue
+/// families when `concurrent`, else EXCLUSIVE.
+fn sharing(ctx: &DeviceContext, concurrent: bool) -> (vk::SharingMode, Vec<u32>) {
+    match ctx.transfer {
+        Some(t) if concurrent && t.family != ctx.compute_queue_family => {
+            (vk::SharingMode::CONCURRENT, vec![ctx.compute_queue_family, t.family])
+        }
+        _ => (vk::SharingMode::EXCLUSIVE, Vec::new()),
     }
 }

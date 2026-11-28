@@ -261,5 +261,6 @@ Copy to issues or `.task.md` as you go.
 - [x] M9 parity vs llama.cpp: Qwen3-8B + Qwen3-Coder-30B-A3B, 3 prompts each, all pass on the 4090 (2026-11-28; 680M 8B run pending)
 - [x] M10 VRAM budget allocator (2026-11-28: MemoryTracker, VK_EXT_memory_budget, custom allocator)
 - [x] M11 block residency (2026-11-28: ResidencyPlan streams 9 expert layers from pinned host memory; 30B runs at a 16 GB cap)
-- [ ] M12–M13 overlap + wedge benchmark (M13 also needs multi-sequence batched decode)
+- [x] M12 copy/compute overlap (2026-11-28: transfer-queue copies + timeline semaphores, evenly spread streamed layers; 30B prefill at 16 GB 1196 → 2984 tok/s)
+- [ ] M13 wedge benchmark (needs multi-sequence batched decode first)
 - [ ] M14–M16 Serve + reproduce + AMD

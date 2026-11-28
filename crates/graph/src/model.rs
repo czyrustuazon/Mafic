@@ -226,7 +226,7 @@ impl ResidencyPlan {
         }
         ensure!(cfg.arch == Arch::Qwen3Moe, "weights ({}) + reserve ({}) exceed the VRAM budget ({} free) and only MoE expert layers can stream", fmt_bytes(total), fmt_bytes(reserve), fmt_bytes(free));
         // Per-layer expert bytes and slot size.
-        let mut layers: Vec<(u32, u64, u64)> = (0..cfg.n_layer)
+        let layers: Vec<(u32, u64, u64)> = (0..cfg.n_layer)
             .map(|i| {
                 let p = |s: &str| format!("blk.{i}.{s}.weight");
                 let parts = [size(&p("ffn_gate_exps")), size(&p("ffn_up_exps")), size(&p("ffn_down_exps"))];
@@ -235,21 +235,24 @@ impl ResidencyPlan {
                 (i, parts.iter().sum::<u64>(), slot)
             })
             .collect();
-        // Largest layers first: frees the budget with the fewest streamed layers.
-        layers.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        let (mut streamed, mut freed, mut slot) = (Vec::new(), 0u64, 0u64);
-        for &(i, bytes, s) in &layers {
-            streamed.push(i);
-            freed += bytes;
-            slot = slot.max(s);
-            if need - freed + slot * N_SLOTS as u64 <= free {
-                streamed.sort();
+        // M12: spread the streamed layers evenly through the network, so each copy has the
+        // compute of the layers in between to hide behind (and two slots suffice). Use the
+        // smallest count that fits.
+        let n_layer = layers.len();
+        let mut last = 0;
+        for n in 1..=n_layer {
+            let pick: Vec<usize> = (0..n).map(|j| ((2 * j + 1) * n_layer) / (2 * n)).collect();
+            let freed: u64 = pick.iter().map(|&i| layers[i].1).sum();
+            let slot = pick.iter().map(|&i| layers[i].2).max().unwrap_or(0);
+            last = need - freed + slot * N_SLOTS as u64;
+            if last <= free {
+                let streamed = pick.iter().map(|&i| layers[i].0).collect();
                 return Ok(Self { streamed, resident_bytes: total - freed, streamed_bytes: freed, slot_bytes: slot });
             }
         }
         bail!(
             "even with every expert layer streamed, the rest of the model + slots + reserve ({}) exceeds the VRAM budget ({} free)",
-            fmt_bytes(need - freed + slot * N_SLOTS as u64),
+            fmt_bytes(last),
             fmt_bytes(free)
         )
     }
@@ -374,7 +377,7 @@ impl<'a> Model<'a> {
         let t0 = Instant::now();
         let mut slots = Vec::new();
         for _ in 0..if plan.streamed.is_empty() { 0 } else { N_SLOTS } {
-            slots.push(DeviceBuffer::new_class(ctx, plan.slot_bytes, MemClass::Staging).context("expert slot")?);
+            slots.push(DeviceBuffer::new_shared(ctx, plan.slot_bytes, MemClass::Staging).context("expert slot")?);
         }
         let token_embd = l.load("token_embd.weight")?;
         let output_norm = l.load("output_norm.weight")?;

@@ -16,7 +16,7 @@ use std::time::Instant;
 use vulkan_llm_kernels::ops::{moe_group_words, rope_table, GemvConfigs, Ops, XIn};
 use vulkan_llm_kernels::profile::KernelProfiles;
 use vulkan_llm_runtime::{
-    AsRange, BufferRange, DescriptorArena, DeviceBuffer, DeviceContext, HostBuffer, MemClass, Recorder,
+    AsRange, BufferRange, CopyQueue, DescriptorArena, DeviceBuffer, DeviceContext, HostBuffer, MemClass, Recorder, Timeline,
     Submitter,
 };
 
@@ -97,6 +97,11 @@ pub struct Session<'a, 'm> {
     dec_rec: Recorder<'a>,
     dec_arena: DescriptorArena<'a>,
     dec_ready: bool,
+    /// M12: transfer-queue copies of streamed expert layers (None without a dedicated
+    /// transfer family: copies then run inline on the compute queue) and the compute
+    /// stream's timeline, signalled at each split.
+    copyq: Option<CopyQueue<'a>>,
+    csem: Timeline<'a>,
     /// Next position to fill.
     pub pos: u32,
     /// GPU time of the last forward call, ns.
@@ -195,6 +200,8 @@ impl<'a, 'm> Session<'a, 'm> {
             dec_rec: Recorder::new(ctx)?,
             dec_arena: DescriptorArena::new(ctx),
             dec_ready: false,
+            copyq: CopyQueue::new(ctx)?,
+            csem: Timeline::new(ctx)?,
             pos: 0,
             last_gpu_ns: None,
             last_host_ms: (0.0, 0.0, 0.0),
@@ -266,7 +273,30 @@ impl<'a, 'm> Session<'a, 'm> {
             self.g.write_inputs(chunk, self.pos);
             self.arena.reset()?;
             self.rec.begin()?;
-            self.g.record(&mut self.rec, &mut self.arena, chunk.len() as u32, i + 1 == n_chunks)?;
+            // M12: streamed expert layers copy on the transfer queue, overlapped with compute.
+            let mut stream = match self.copyq.as_mut() {
+                Some(q) if !self.g.model.plan.streamed.is_empty() => {
+                    q.begin()?;
+                    Some(StreamJobs {
+                        copy_sem: q.timeline.sem,
+                        pbase: q.timeline.value,
+                        csem: self.csem.sem,
+                        cbase: self.csem.value,
+                        jobs: Vec::new(),
+                    })
+                }
+                _ => None,
+            };
+            self.g.record(&mut self.rec, &mut self.arena, chunk.len() as u32, i + 1 == n_chunks, stream.as_mut())?;
+            if let (Some(st), Some(q)) = (stream, self.copyq.as_mut()) {
+                for (j, regions) in st.jobs.iter().enumerate() {
+                    // Slot j % 2 was last read by job j - 2, in the segment that ended at
+                    // split j - 1 (compute value cbase + j).
+                    let wait = (j >= 2).then(|| (st.csem, st.cbase + j as u64));
+                    q.submit(regions, wait)?;
+                }
+                self.csem.value = st.cbase + st.jobs.len() as u64;
+            }
             let t1 = Instant::now();
             gpu_ns += self.rec.submit_wait()?.unwrap_or(0.0);
             self.last_host_ms.0 += (t1 - t0).as_secs_f64() * 1e3;
@@ -296,7 +326,7 @@ impl<'a, 'm> Session<'a, 'm> {
         if !self.dec_ready {
             self.dec_arena.reset()?;
             self.dec_rec.begin_reusable()?;
-            self.g.record(&mut self.dec_rec, &mut self.dec_arena, 1, false)?;
+            self.g.record(&mut self.dec_rec, &mut self.dec_arena, 1, false, None)?;
             self.dec_rec.end()?;
             self.dec_ready = true;
         }
@@ -345,7 +375,7 @@ impl<'a> Graph<'a, '_> {
 
     /// Record one forward pass over `t` tokens (inputs in `tokens` / `positions`). The
     /// recording does not depend on the positions' values, only on `t`.
-    fn record(&self, rec: &mut Recorder, ar: &mut DescriptorArena, t: u32, want_logits: bool) -> Result<()> {
+    fn record(&self, rec: &mut Recorder, ar: &mut DescriptorArena, t: u32, want_logits: bool, mut stream: Option<&mut StreamJobs>) -> Result<()> {
         let c = &self.model.cfg;
         let (ops, s, m) = (&self.ops, &self.s, self.model);
         let cap = self.capture.as_ref();
@@ -494,6 +524,7 @@ impl<'a> Graph<'a, '_> {
                     // memory (few tokens touch few experts: only those cross PCIe) or copied
                     // into a VRAM slot first (prefill / batches touch most experts). The copy
                     // completes at the barrier after the router.
+                    let mut copies: Vec<(BufferRange, BufferRange, u64)> = Vec::new();
                     let (gu, dn) = if l.streamed() && slots as u64 * 2 >= c.n_expert as u64 {
                         let si = m.plan.streamed.iter().position(|&s| s as usize == li).expect("streamed layer in plan");
                         let slot = &m.slots[si % m.slots.len()];
@@ -504,7 +535,7 @@ impl<'a> Graph<'a, '_> {
                             .zip(&offs)
                             .map(|(w, &o)| {
                                 let dst = slot.slice(o, w.bytes);
-                                rec.copy(w.range(), dst, w.bytes);
+                                copies.push((w.range(), dst, w.bytes));
                                 W { q: w.q, r: dst, n: w.n, k: w.k }
                             })
                             .collect();
@@ -530,6 +561,24 @@ impl<'a> Graph<'a, '_> {
                     if let Some(cap) = cap {
                         let len = slots as u64 * 4;
                         rec.copy(ids, cap.ids.slice(li as u64 * mb * k as u64 * 4, len), len);
+                    }
+                    if !copies.is_empty() {
+                        match stream.as_deref_mut() {
+                            // M12: the copy runs on the transfer queue (submitted after
+                            // recording); the compute stream splits here and the rest waits
+                            // for it. Job i signals the copy timeline with pbase + i + 1.
+                            Some(st) => {
+                                let i = st.jobs.len() as u64;
+                                rec.split((st.csem, st.cbase + i + 1), (st.copy_sem, st.pbase + i + 1))?;
+                                st.jobs.push(copies);
+                            }
+                            None => {
+                                for (src, dst, len) in copies {
+                                    rec.copy(src, dst, len);
+                                }
+                                rec.barrier();
+                            }
+                        }
                     }
                     let (dx, dxin) = ffn_in(rec, ar, gu, src, xin, slots, c.expert_ffn, Some((ids, grp)), k)?;
                     let y = s.expert_out.slice(0, slots as u64 * c.dim as u64 * f);
@@ -605,4 +654,14 @@ impl GU {
             GateUp::Separate { gate, up } => GU::Separate(W::of(gate), W::of(up)),
         }
     }
+}
+
+/// M12 bookkeeping for one forward chunk: the copy jobs recorded at each split, and the
+/// timeline bases they and the compute segments count from.
+struct StreamJobs {
+    copy_sem: ash::vk::Semaphore,
+    pbase: u64,
+    csem: ash::vk::Semaphore,
+    cbase: u64,
+    jobs: Vec<Vec<(BufferRange, BufferRange, u64)>>,
 }

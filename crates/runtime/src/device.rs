@@ -144,7 +144,8 @@ impl DeviceContext {
             .maintenance4(true);
         // hostQueryReset: transfer-only queues can't record vkCmdResetQueryPool, so timed
         // copies on the copy engine reset their timestamp queries from the host.
-        let mut features12 = vk::PhysicalDeviceVulkan12Features::default().host_query_reset(true);
+        // timelineSemaphore: M12 copy/compute overlap across the transfer and compute queues.
+        let mut features12 = vk::PhysicalDeviceVulkan12Features::default().host_query_reset(true).timeline_semaphore(true);
         let coopmat_f16 = probe_coopmat_f16(&entry, &instance, physical_device.handle);
         let mut coopmat_features = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
         let mut device_exts: Vec<*const std::ffi::c_char> = Vec::new();
@@ -481,6 +482,7 @@ fn require_vulkan_13(
         ("synchronization2", f13.synchronization2),
         ("maintenance4", f13.maintenance4),
         ("hostQueryReset", f12.host_query_reset),
+        ("timelineSemaphore", f12.timeline_semaphore),
     ]
     .into_iter()
     .filter(|(_, v)| *v != vk::TRUE)

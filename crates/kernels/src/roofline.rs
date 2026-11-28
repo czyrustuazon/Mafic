@@ -23,6 +23,16 @@ fn median(mut v: Vec<f64>) -> f64 {
 
 /// Read `bytes` (should be ≫ L2) with several grid sizes; best median wins.
 pub fn measure_read_bandwidth(ctx: &DeviceContext, bytes: u64, runs: usize) -> Result<f64> {
+    measure_read_impl(ctx, bytes, runs, false)
+}
+
+/// M12: bandwidth of compute-shader reads straight from pinned system memory over PCIe (the
+/// zero-copy path for streamed expert weights), same kernel as the DRAM probe.
+pub fn measure_pinned_read_bandwidth(ctx: &DeviceContext, bytes: u64, runs: usize) -> Result<f64> {
+    measure_read_impl(ctx, bytes, runs, true)
+}
+
+fn measure_read_impl(ctx: &DeviceContext, bytes: u64, runs: usize, pinned: bool) -> Result<f64> {
     let kernel = ComputeKernel::new(
         ctx,
         &KernelDesc {
@@ -35,22 +45,32 @@ pub fn measure_read_bandwidth(ctx: &DeviceContext, bytes: u64, runs: usize) -> R
         },
     )?;
     let n4 = (bytes / 16) as u32;
-    let src = DeviceBuffer::new(ctx, n4 as u64 * 16)?;
     let submitter = Submitter::new(ctx)?;
-    // Contents don't matter for bandwidth, but keep them finite and defined.
-    let chunk = vec![0u8; 64 << 20];
-    let mut uploaded = 0u64;
-    while uploaded < src.size {
-        let len = chunk.len().min((src.size - uploaded) as usize);
-        upload_at(&submitter, &src, uploaded, &chunk[..len])?;
-        uploaded += len as u64;
-    }
+    let (dev, host);
+    let src: &dyn GpuBuffer = if pinned {
+        let mut h = vulkan_llm_runtime::HostBuffer::pinned(ctx, n4 as u64 * 16)?;
+        h.bytes_mut().fill(0);
+        host = h;
+        &host
+    } else {
+        let d = DeviceBuffer::new(ctx, n4 as u64 * 16)?;
+        // Contents don't matter for bandwidth, but keep them finite and defined.
+        let chunk = vec![0u8; 64 << 20];
+        let mut uploaded = 0u64;
+        while uploaded < d.size {
+            let len = chunk.len().min((d.size - uploaded) as usize);
+            upload_at(&submitter, &d, uploaded, &chunk[..len])?;
+            uploaded += len as u64;
+        }
+        dev = d;
+        &dev
+    };
     let max_groups = ctx.properties.limits.max_compute_work_group_count[0];
     let mut best = 0.0f64;
     for groups in [1024u32, 4096, 16384, 65535] {
         let groups = groups.min(max_groups);
         let dst = DeviceBuffer::new(ctx, groups as u64 * WG as u64 * 4)?;
-        kernel.bind(&[&src as &dyn GpuBuffer, &dst])?;
+        kernel.bind(&[src, &dst])?;
         let push = n4.to_le_bytes();
         for _ in 0..5 {
             submitter.dispatch_timed(&kernel, [groups, 1, 1], &push)?;

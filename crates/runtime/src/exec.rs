@@ -278,6 +278,13 @@ pub struct Recorder<'a> {
     /// Optional per-dispatch GPU timestamps ([`Self::enable_profiling`]).
     profile: Option<Profiler>,
     pub dispatches: usize,
+    /// M12 segmented recording ([`Self::split`]): the first command buffer, extra ones
+    /// reused across calls, how many extras the current recording used, and the semaphore
+    /// wait the next submission must carry.
+    primary: vk::CommandBuffer,
+    extra: Vec<vk::CommandBuffer>,
+    segments: usize,
+    pending_wait: Option<(vk::Semaphore, u64)>,
 }
 
 struct Profiler {
@@ -300,6 +307,10 @@ impl<'a> Recorder<'a> {
             one_time: false,
             profile: None,
             dispatches: 0,
+            primary: vk::CommandBuffer::null(),
+            extra: Vec::new(),
+            segments: 0,
+            pending_wait: None,
         };
         unsafe {
             this.pool = device.create_command_pool(
@@ -314,6 +325,7 @@ impl<'a> Recorder<'a> {
                     .level(vk::CommandBufferLevel::PRIMARY)
                     .command_buffer_count(1),
             )?[0];
+            this.primary = this.cmd;
             this.fence = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
             if ctx.timestamp_valid_bits > 0 {
                 this.queries = device.create_query_pool(
@@ -375,6 +387,10 @@ impl<'a> Recorder<'a> {
         ensure!(!self.recording, "already recording");
         self.recorded = false;
         self.one_time = flags.contains(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // Earlier segments of the previous recording finished before its final fence.
+        self.cmd = self.primary;
+        self.segments = 0;
+        self.pending_wait = None;
         let device = &self.ctx.device;
         unsafe {
             device.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
@@ -501,6 +517,40 @@ impl<'a> Recorder<'a> {
         Ok(())
     }
 
+    /// M12: end the current segment and submit it now, signalling timeline `signal` when it
+    /// completes; keep recording into a fresh command buffer whose submission will first wait
+    /// for timeline `wait_next` (e.g. a copy-queue value). One-time recordings only. Work in
+    /// the new segment is ordered after the old one by a [`Self::barrier`] (same queue).
+    pub fn split(&mut self, signal: (vk::Semaphore, u64), wait_next: (vk::Semaphore, u64)) -> Result<()> {
+        ensure!(self.recording && self.one_time, "split needs a one-time recording in progress");
+        let device = &self.ctx.device;
+        unsafe { device.end_command_buffer(self.cmd)? };
+        submit_cmd(self.ctx, self.ctx.compute_queue, self.cmd, self.pending_wait.take(), Some(signal), vk::Fence::null())?;
+        self.pending_wait = Some(wait_next);
+        if self.segments == self.extra.len() {
+            let cb = unsafe {
+                device.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(self.pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )?[0]
+            };
+            self.extra.push(cb);
+        }
+        self.cmd = self.extra[self.segments];
+        self.segments += 1;
+        unsafe {
+            device.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
+            device.begin_command_buffer(
+                self.cmd,
+                &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+        }
+        self.barrier();
+        Ok(())
+    }
+
     /// Submit the finished command buffer and wait. Returns GPU ns (if timestamps exist).
     pub fn resubmit_wait(&mut self) -> Result<Option<f64>> {
         ensure!(self.recorded, "nothing recorded");
@@ -508,13 +558,8 @@ impl<'a> Recorder<'a> {
             self.recorded = false;
         }
         let device = &self.ctx.device;
+        submit_cmd(self.ctx, self.ctx.compute_queue, self.cmd, self.pending_wait.take(), None, self.fence)?;
         unsafe {
-            let cmds = [vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd)];
-            device.queue_submit2(
-                self.ctx.compute_queue,
-                &[vk::SubmitInfo2::default().command_buffer_infos(&cmds)],
-                self.fence,
-            )?;
             device.wait_for_fences(&[self.fence], true, u64::MAX)?;
             device.reset_fences(&[self.fence])?;
             if self.queries == vk::QueryPool::null() {
@@ -552,3 +597,153 @@ impl Drop for Recorder<'_> {
     }
 }
 
+
+/// Submit one command buffer, optionally waiting for / signalling a timeline semaphore value
+/// (all stages: the copy/compute hand-offs are whole-segment granularity).
+fn submit_cmd(
+    ctx: &DeviceContext,
+    queue: vk::Queue,
+    cmd: vk::CommandBuffer,
+    wait: Option<(vk::Semaphore, u64)>,
+    signal: Option<(vk::Semaphore, u64)>,
+    fence: vk::Fence,
+) -> Result<()> {
+    let cmds = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+    let waits: Vec<_> = wait
+        .map(|(s, v)| {
+            vk::SemaphoreSubmitInfo::default().semaphore(s).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        })
+        .into_iter()
+        .collect();
+    let signals: Vec<_> = signal
+        .map(|(s, v)| {
+            vk::SemaphoreSubmitInfo::default().semaphore(s).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        })
+        .into_iter()
+        .collect();
+    let info = vk::SubmitInfo2::default()
+        .command_buffer_infos(&cmds)
+        .wait_semaphore_infos(&waits)
+        .signal_semaphore_infos(&signals);
+    unsafe { ctx.device.queue_submit2(queue, &[info], fence)? };
+    Ok(())
+}
+
+/// A timeline semaphore (Vulkan 1.2) with its last value handed out.
+pub struct Timeline<'a> {
+    ctx: &'a DeviceContext,
+    pub sem: vk::Semaphore,
+    /// Highest value submitted for signalling so far.
+    pub value: u64,
+}
+
+impl<'a> Timeline<'a> {
+    pub fn new(ctx: &'a DeviceContext) -> Result<Self> {
+        let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+        let sem = unsafe { ctx.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None)? };
+        Ok(Self { ctx, sem, value: 0 })
+    }
+
+    /// Block the host until the semaphore reaches `value`.
+    pub fn wait(&self, value: u64) -> Result<()> {
+        let (sems, vals) = ([self.sem], [value]);
+        unsafe {
+            self.ctx
+                .device
+                .wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), u64::MAX)?
+        };
+        Ok(())
+    }
+}
+
+impl Drop for Timeline<'_> {
+    fn drop(&mut self) {
+        unsafe { self.ctx.device.destroy_semaphore(self.sem, None) };
+    }
+}
+
+/// M12: copies on the dedicated transfer queue (the copy engine: ~23.5 GB/s H2D on the 4090
+/// vs ~8–12 GB/s for copies on the compute queue). Each [`Self::submit`] is one batch of
+/// regions that may wait for another queue's timeline value and signals this queue's
+/// [`Timeline`] with the returned value. Buffers it touches must be shared (CONCURRENT)
+/// with the compute queue family.
+pub struct CopyQueue<'a> {
+    ctx: &'a DeviceContext,
+    queue: vk::Queue,
+    pool: vk::CommandPool,
+    cmds: Vec<vk::CommandBuffer>,
+    next: usize,
+    pub timeline: Timeline<'a>,
+}
+
+impl<'a> CopyQueue<'a> {
+    /// `None` when the device has no dedicated transfer queue family.
+    pub fn new(ctx: &'a DeviceContext) -> Result<Option<Self>> {
+        let Some(t) = ctx.transfer else { return Ok(None) };
+        let pool = unsafe {
+            ctx.device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(t.family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )?
+        };
+        Ok(Some(Self { ctx, queue: t.queue, pool, cmds: Vec::new(), next: 0, timeline: Timeline::new(ctx)? }))
+    }
+
+    /// Start a new round of submissions: waits until every earlier copy finished, so their
+    /// command buffers can be reused.
+    pub fn begin(&mut self) -> Result<()> {
+        self.timeline.wait(self.timeline.value)?;
+        self.next = 0;
+        Ok(())
+    }
+
+    /// Copy `regions` (src, dst, bytes) after `wait` (another queue's timeline value);
+    /// returns the value this queue's timeline reaches when the copies are done.
+    pub fn submit(&mut self, regions: &[(BufferRange, BufferRange, u64)], wait: Option<(vk::Semaphore, u64)>) -> Result<u64> {
+        let device = &self.ctx.device;
+        if self.next == self.cmds.len() {
+            let cb = unsafe {
+                device.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(self.pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )?[0]
+            };
+            self.cmds.push(cb);
+        }
+        let cmd = self.cmds[self.next];
+        self.next += 1;
+        unsafe {
+            device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+            device.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            for &(src, dst, len) in regions {
+                ensure!(len <= src.range && len <= dst.range, "copy of {len} bytes overruns a range");
+                device.cmd_copy_buffer(
+                    cmd,
+                    src.buffer,
+                    dst.buffer,
+                    &[vk::BufferCopy { src_offset: src.offset, dst_offset: dst.offset, size: len }],
+                );
+            }
+            device.end_command_buffer(cmd)?;
+        }
+        self.timeline.value += 1;
+        let v = self.timeline.value;
+        submit_cmd(self.ctx, self.queue, cmd, wait, Some((self.timeline.sem, v)), vk::Fence::null())?;
+        Ok(v)
+    }
+}
+
+impl Drop for CopyQueue<'_> {
+    fn drop(&mut self) {
+        // Wait for outstanding copies before freeing their command buffers.
+        let _ = self.timeline.wait(self.timeline.value);
+        unsafe { self.ctx.device.destroy_command_pool(self.pool, None) };
+    }
+}

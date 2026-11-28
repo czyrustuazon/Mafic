@@ -13,6 +13,7 @@ path = "src/bin/parity.rs"
 
 [dependencies]
 anyhow.workspace = true
+ash.workspace = true
 bytemuck.workspace = true
 env_logger.workspace = true
 log.workspace = true
