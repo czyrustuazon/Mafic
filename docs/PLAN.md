@@ -145,7 +145,7 @@ Detail: [strategy/autotuning.md](strategy/autotuning.md)
 
 Refs: [workstreams/memory-tiling.md](workstreams/memory-tiling.md), [ggml-vulkan-notes.md](ggml-vulkan-notes.md)
 
-**Exit gate:** M9 on Qwen3-30B-A3B + decode tokens/s within ~2× of llama.cpp Vulkan on 4090 for the same model (honest baseline), or a clear bottleneck documented in RESULTS. Prefill gap may stay larger until cooperative-matrix variants land (Phase 5.1).
+**Exit gate:** M9 on Qwen3-30B-A3B + decode tokens/s within ~2× of llama.cpp Vulkan on 4090 for the same model (honest baseline), or a clear bottleneck documented in RESULTS. Prefill gap may stay larger until cooperative-matrix variants land (Phase 5.1). **Met 2026-11-28 (4090):** M9 passes on both models; decode 219 vs llama.cpp Vulkan 258 tok/s (0.85×) on the 30B, 142 vs 159 (0.89×) on the 8B; prefill 0.66× (30B) / 0.25× (8B).
 
 ---
 

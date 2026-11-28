@@ -48,7 +48,13 @@ After any shader change: re-tune (`vulkan-llm-tune --kernel gemv_q --grid full`;
 
 Re-run `parity/run.sh ... PHASE=check` after each change. The llama.cpp outputs are committed under `parity/out/<model>/`, so `PHASE=check` needs no llama-server.
 
-Also owed: re-run M4–M8 on the 680M (the 30B won't fit there; use Qwen3-8B), Vulkan llama.cpp baseline (M2b), and the Blossom `llama-server` was stopped for these runs (restart it if you need it).
+**llama.cpp Vulkan baseline (done 2026-11-28).** The official b12032 Windows Vulkan release (same commit as the local CUDA build) is in `C:\Users\Zepse\Documents\llama-vulkan-b12032\bin\`; it uses NV_coopmat2.
+- **Full VRAM:** 30B pp512 5061 / tg128 258 (CUDA 9613 / 252); 8B pp 9383 / tg 159.
+- **Ours vs Vulkan:** 30B decode 219 = 0.85×, prefill 3329 = 0.66×; 8B decode 142 = 0.89×, prefill 2318 = 0.25×. The Phase 2 exit gate (decode within ~2× of llama.cpp Vulkan) is met.
+- **At `-ncmoe 10`** (≈ the 16 GB cap): Vulkan decode B=1/8/16/32 = 50/175/281/100 and pp ≈ 850–920, about half of CUDA, so the M13 bar is lower against Vulkan.
+- Rows are in RESULTS.
+
+Also owed: re-run M4–M8 on the 680M (the 30B won't fit there; use Qwen3-8B). The Blossom `llama-server` was stopped for these runs (restart it if you need it).
 
 ### M4a summary (2026-11-28)
 
@@ -82,7 +88,7 @@ M2b is done (Dr Light pause over). Everything is in [RESULTS](../profiling/RESUL
 **Still open from M2b:**
 
 1. ~~M4~~ ✓ (see above).
-2. **Owed (not blocking M4a):** re-run the M2b llama.cpp sweep with a **Vulkan** llama.cpp build (like-for-like baseline; only the CUDA build exists locally, in `C:\Users\Zepse\Documents\Blossom\Brains\runtime\`). Same commands:
+2. ~~**Owed:** re-run the M2b llama.cpp sweep with a **Vulkan** llama.cpp build~~ (done 2026-11-28, see Resume here) (like-for-like baseline; only the CUDA build exists locally, in `C:\Users\Zepse\Documents\Blossom\Brains\runtime\`). Same commands:
    ```bash
    llama-bench.exe -m <model> -ngl 99 -ncmoe 0,4,7,10,14,48 -p 512 -n 128 -r 2 -o md
    llama-batched-bench.exe -m <model> -ngl 99 -ncmoe 10 -c 16384 -npp 128 -ntg 128 -npl 1,8,16,32
