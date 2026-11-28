@@ -27,11 +27,14 @@ pub struct SessionConfig {
     pub ctx_len: u32,
     /// Max tokens per forward call; longer prompts are fed in chunks.
     pub max_batch: u32,
+    /// Run prefill GEMMs on tensor cores (f16 inputs, f32 accumulate) when the device
+    /// supports cooperative matrices; false = scalar FP32 everywhere (exact-reference checks).
+    pub coopmat: bool,
 }
 
 impl Default for SessionConfig {
     fn default() -> Self {
-        Self { ctx_len: 4096, max_batch: 512 }
+        Self { ctx_len: 4096, max_batch: 512, coopmat: true }
     }
 }
 
@@ -113,7 +116,10 @@ impl<'a, 'm> Session<'a, 'm> {
         let c = &model.cfg;
         ensure!(cfg.max_batch >= 1 && cfg.ctx_len >= cfg.max_batch, "bad session config");
         let t = cfg.max_batch as u64;
-        let ops = Ops::with_profile(ctx, GemvConfigs::default(), profiles, &model.gemv_shapes())?;
+        let mut ops = Ops::with_profile(ctx, GemvConfigs::default(), profiles, &model.gemv_shapes())?;
+        if !cfg.coopmat {
+            ops.disable_coopmat();
+        }
         let kv_bytes = cfg.ctx_len as u64 * c.kv_dim() as u64 * 4;
         let mut k_cache = Vec::with_capacity(c.n_layer as usize);
         let mut v_cache = Vec::with_capacity(c.n_layer as usize);
@@ -203,6 +209,11 @@ impl<'a, 'm> Session<'a, 'm> {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+    }
+
+    /// Whether prefill GEMMs run on tensor cores (f16 inputs).
+    pub fn uses_coopmat(&self) -> bool {
+        self.g.ops.uses_coopmat()
     }
 
     pub fn ctx_len(&self) -> u32 {
@@ -456,7 +467,10 @@ impl<'a> Graph<'a, '_> {
                     let ids = s.expert_ids.slice(0, slots as u64 * 4);
                     let wts = s.expert_w.slice(0, slots as u64 * 4);
                     let grp = s.groups.slice(0, moe_group_words(slots, c.n_expert) * 4);
-                    lin(rec, ar, router, src, xin, logits, false)?;
+                    // Router: 128 rows is too few GEMM tiles to fill the GPU, and its weights
+                    // (1 MB) stay in L2, so it is a batched GEMV on both paths.
+                    let r = router;
+                    ops.gemv_ex(rec, ar, r.q, r.buf.whole(), src, xin, logits, None, r.n, r.k, t, 1, false)?;
                     rec.barrier();
                     ops.moe_route(rec, ar, logits, ids, wts, t, c.n_expert, k, true)?;
                     rec.barrier();

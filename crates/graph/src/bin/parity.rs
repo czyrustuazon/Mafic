@@ -58,6 +58,15 @@ const TIE: f64 = 0.5;
 const FLOOR_MEAN: f64 = 1.25;
 const FLOOR_MAX: f64 = 1.5;
 
+/// GPU-vs-CPU-reference gates when prefill GEMMs run on tensor cores (f16 inputs, f32
+/// accumulate): per-layer hidden rel-L2 and the router-probability gap at which an expert-set
+/// difference counts as a near-tie (2026-11-28, 30B: hidden ≤ 1.4e-2, gaps ≤ 3e-3). Logits are
+/// gated against llama.cpp CUDA's own distance from the reference; F16_MAX_DLP (top-10
+/// |Δlogprob|) applies only without llama.cpp data.
+const F16_MAX_HIDDEN: f64 = 5e-2;
+const F16_EXPERT_GAP: f64 = 5e-3;
+const F16_MAX_DLP: f64 = 2.0;
+
 /// "max X, mean Y, p90 Z" of per-step max |Δlogprob|.
 fn stats(v: &[f64]) -> String {
     let mut s = v.to_vec();
@@ -106,6 +115,7 @@ fn main() -> Result<()> {
     let mut model_path = None;
     let mut prompt = String::from("The capital of France is");
     let (mut chat, mut emit, mut cpu) = (false, false, false);
+    let mut coopmat = true;
     let mut llama_path = None;
     let mut n_gen = 64usize;
     let mut tf_prompts: Option<String> = None;
@@ -121,6 +131,7 @@ fn main() -> Result<()> {
             "--chat" => chat = true,
             "--emit-ids" => emit = true,
             "--cpu" => cpu = true,
+            "--no-coopmat" => coopmat = false,
             "--llama" => llama_path = Some(val()?),
             "--gen" | "-n" => n_gen = val()?.parse()?,
             "--tf-prompts" => tf_prompts = Some(val()?),
@@ -181,7 +192,7 @@ fn main() -> Result<()> {
     let profiles = KernelProfiles::load_for(&ctx)?;
     let model = Model::load(&ctx, &gguf)?;
     let c = model.cfg.clone();
-    let mut sess = Session::new(&ctx, &model, &profiles, SessionConfig { ctx_len: 2048, max_batch: 512 })?;
+    let mut sess = Session::new(&ctx, &model, &profiles, SessionConfig { ctx_len: 2048, max_batch: 512, coopmat })?;
     println!("model {:?}, prompt {p} tokens", c.arch);
 
     // --- our free-running greedy continuation ---
@@ -323,6 +334,9 @@ fn main() -> Result<()> {
         let at: Vec<usize> = (p - 1..seq.len()).collect();
         let t0 = std::time::Instant::now();
         let r = reference::forward(&gguf, &c, &seq, &at)?;
+        // Exact gates for the FP32 path; the tensor-core prefill rounds GEMM inputs to f16.
+        let exact = !sess.uses_coopmat();
+        println!("reference gates: {}", if exact { "exact (FP32 path)" } else { "f16 tensor-core prefill (use --no-coopmat for exact)" });
         println!("cpu reference: {} tokens in {:.1}s", seq.len(), t0.elapsed().as_secs_f64());
         let d = c.dim as usize;
         let mut worst_layer = (0usize, 0f64);
@@ -338,7 +352,7 @@ fn main() -> Result<()> {
             worst_layer.0,
             worst_layer.1
         );
-        if worst_layer.1 > 1e-3 {
+        if worst_layer.1 > if exact { 1e-3 } else { F16_MAX_HIDDEN } {
             pass = false;
         }
         if c.n_expert > 0 {
@@ -358,7 +372,7 @@ fn main() -> Result<()> {
                         let mut s: Vec<f32> = pr.to_vec();
                         s.sort_by(|a, b| b.total_cmp(a));
                         let gap = (s[k - 1] - s[k]) as f64;
-                        if gap < 1e-4 {
+                        if gap < if exact { 1e-4 } else { F16_EXPERT_GAP } {
                             ties += 1;
                         } else {
                             pass = false;
@@ -382,19 +396,73 @@ fn main() -> Result<()> {
                 flips += 1;
             }
         }
-        println!("logits (GPU vs CPU) over {n} steps: max |Δlogit| {worst:.4}, argmax flips {flips}");
-        if worst > 0.1 {
+        // Same metric as vs llama.cpp: per step, max |Δlogprob| over the reference's top-10
+        // tokens with log-prob > MIN_LP.
+        let lp_steps: Vec<f64> = gpu_logits
+            .iter()
+            .zip(&r.logits)
+            .map(|(gl, cl)| {
+                let (lg, lc) = (log_softmax(gl), log_softmax(cl));
+                let mut order: Vec<usize> = (0..lc.len()).collect();
+                order.sort_by(|&a, &b| lc[b].total_cmp(&lc[a]));
+                order[..10].iter().filter(|&&i| lc[i] > MIN_LP).map(|&i| (lg[i] - lc[i]).abs()).fold(0.0, f64::max)
+            })
+            .collect();
+        println!(
+            "logits (GPU vs CPU) over {n} steps: max |Δlogit| {worst:.4}, argmax flips {flips}; top-10 {}",
+            stats(&lp_steps)
+        );
+        if let Some((i, _)) = lp_steps.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)) {
+            let (lg, lc) = (log_softmax(&gpu_logits[i]), log_softmax(&r.logits[i]));
+            let mut order: Vec<usize> = (0..lc.len()).collect();
+            order.sort_by(|&a, &b| lc[b].total_cmp(&lc[a]));
+            let w = *order[..10]
+                .iter()
+                .filter(|&&j| lc[j] > MIN_LP)
+                .max_by(|&&a, &&b| (lg[a] - lc[a]).abs().total_cmp(&(lg[b] - lc[b]).abs()))
+                .unwrap();
+            println!(
+                "  worst: step {i}: {:?} GPU {:.3} vs CPU {:.3} (CPU top-1 {:?} {:.3})",
+                tok.decode(&[w as u32], true),
+                lg[w],
+                lc[w],
+                tok.decode(&[order[0] as u32], true),
+                lc[order[0]]
+            );
+        }
+        if exact && worst > 0.1 {
             pass = false;
         }
-        if let Some(steps) = &llama {
-            let mut worst = 0f64;
+        // llama.cpp CUDA's own distance from the exact reference (same metric, its top-10).
+        let llama_steps: Option<Vec<f64>> = llama.as_ref().map(|steps| {
             let mut agree = 0;
-            for (s, cl) in steps.iter().zip(&r.logits) {
-                let lp = log_softmax(cl);
-                worst = worst.max(s.top.iter().filter(|t| t.1 > MIN_LP).map(|&(id, l)| (lp[id as usize] - l).abs()).fold(0.0, f64::max));
-                agree += (argmax(cl) == s.id) as usize;
+            let per: Vec<f64> = steps
+                .iter()
+                .zip(&r.logits)
+                .map(|(s, cl)| {
+                    let lp = log_softmax(cl);
+                    agree += (argmax(cl) == s.id) as usize;
+                    s.top.iter().filter(|t| t.1 > MIN_LP).map(|&(id, l)| (lp[id as usize] - l).abs()).fold(0.0, f64::max)
+                })
+                .collect();
+            println!("CPU reference vs llama.cpp: top-1 agree {agree}/{n}, {}", stats(&per));
+            per
+        });
+        if !exact {
+            // Tensor-core prefill (f16 GEMM inputs): no further from the exact reference than
+            // llama.cpp CUDA (Q8 activations) is on average, worst step within 2× of its worst.
+            // Without llama.cpp data, a fixed bound.
+            let ok = match &llama_steps {
+                Some(ls) => mean(&lp_steps) <= mean(ls) && max(&lp_steps) <= 2.0 * max(ls),
+                None => max(&lp_steps) <= F16_MAX_DLP,
+            };
+            println!(
+                "  tensor-core path vs exact reference: {}",
+                if ok { "within llama.cpp's own deviation" } else { "ABOVE TOLERANCE" }
+            );
+            if !ok {
+                pass = false;
             }
-            println!("CPU reference vs llama.cpp: top-1 agree {agree}/{n}, max |Δlogprob| {worst:.4}");
         }
     }
 

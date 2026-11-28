@@ -1,0 +1,5 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// gemm_qcm (tensor cores) for q4k weights; body in gemm_qcm.glsl.
+#define QTYPE 12
+#include "gemm_qcm.glsl"

@@ -1,0 +1,6 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// gemm_qcm (tensor cores) for q6k weights, 32-row tiles for MoE-grouped GEMM; body in gemm_qcm.glsl.
+#define QTYPE 14
+#define CM_BM 32
+#include "gemm_qcm.glsl"

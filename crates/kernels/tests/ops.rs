@@ -214,8 +214,17 @@ fn attention_causal_gqa() {
     let ops = Ops::new(&ctx, GemvConfigs::default()).unwrap();
     // (heads, kv_heads, head_dim, positions): split-KV path with G = 4 and G = 8 (incl.
     // position 0 → one valid row, most splits empty), and the naive fallback (head_dim 64).
-    let cases: [(usize, usize, usize, &[u32]); 3] =
-        [(8, 2, 128, &[200, 201, 202]), (32, 4, 128, &[0, 37, 299]), (8, 2, 64, &[200, 201, 202])];
+    // ≥ 16 tokens take the query-block prefill kernel: 40 tokens (partial last block) at
+    // 100..140 with G = 8, and 20 tokens from position 0 with G = 4.
+    let prefill_a: Vec<u32> = (100..140).collect();
+    let prefill_b: Vec<u32> = (0..20).collect();
+    let cases: [(usize, usize, usize, &[u32]); 5] = [
+        (8, 2, 128, &[200, 201, 202]),
+        (32, 4, 128, &[0, 37, 299]),
+        (8, 2, 64, &[200, 201, 202]),
+        (32, 4, 128, &prefill_a),
+        (8, 2, 128, &prefill_b),
+    ];
     for (h, hkv, d, positions) in cases {
         attention_case(&ctx, &sub, &ops, h, hkv, d, positions);
     }
@@ -441,15 +450,27 @@ fn gemv_fused_inputs() {
 fn gemm_q_dense_and_grouped() {
     let Some(Env { ctx }) = env() else { return };
     let sub = Submitter::new(&ctx).unwrap();
-    let ops = Ops::new(&ctx, GemvConfigs::default()).unwrap();
+    // Tensor-core path (if the device has it), then the scalar path. The tensor-core GEMM
+    // rounds A and the dequantized W to f16, so its reference does too, and its f32
+    // accumulation does not round exactly like a CPU sum (looser tolerance).
+    let r16 = |v: f32| f16_to_f32(f32_to_f16(v));
+    for scalar in [false, true] {
+    let mut ops = Ops::new(&ctx, GemvConfigs::default()).unwrap();
+    if scalar {
+        ops.disable_coopmat();
+    } else if !ops.uses_coopmat() {
+        continue;
+    }
+    let f16_in = ops.uses_coopmat();
+    let tol = if f16_in { (2e-3, 3e-4) } else { (1e-4, 1e-4) };
     for q in QTYPES {
         for k in [768usize, 2048] {
             let (experts, n) = (5usize, 200usize);
             let wb = random_weights(q, experts * n, k, 17);
-            let wf = dequantize(q, &wb);
+            let wf: Vec<f32> = dequantize(q, &wb).into_iter().map(|v| if f16_in { r16(v) } else { v }).collect();
             let w = upload(&ctx, &sub, &wb).unwrap();
             let dot = |e: usize, r: usize, x: &[f32]| -> f64 {
-                (0..k).map(|i| wf[(e * n + r) * k + i] as f64 * x[i] as f64).sum()
+                (0..k).map(|i| wf[(e * n + r) * k + i] as f64 * if f16_in { r16(x[i]) } else { x[i] } as f64).sum()
             };
 
             // Dense, 70 rows (ragged vs the 64-row tile), accumulate onto c0.
@@ -462,7 +483,7 @@ fn gemm_q_dense_and_grouped() {
             });
             let want: Vec<f64> =
                 (0..m).flat_map(|r| (0..n).map(move |j| (r, j))).map(|(r, j)| c0[r * n + j] as f64 + dot(0, j, &a[r * k..(r + 1) * k])).collect();
-            assert_close(&read_f32(&sub, &cb), &want, 1e-4, 1e-4, &format!("gemm_q dense {} k={k}", q.label()));
+            assert_close(&read_f32(&sub, &cb), &want, tol.0, tol.1, &format!("gemm_q dense {} k={k} f16={f16_in}", q.label()));
 
             // Grouped: 40 tokens × top-2 = 80 slots over 5 experts; A rows are tokens (x_div 2).
             let (tokens, top) = (40usize, 2usize);
@@ -480,7 +501,7 @@ fn gemm_q_dense_and_grouped() {
                 .flat_map(|s| (0..n).map(move |j| (s, j)))
                 .map(|(s, j)| dot(ids[s] as usize, j, &a[(s / top) * k..(s / top + 1) * k]))
                 .collect();
-            assert_close(&read_f32(&sub, &yb), &want, 1e-4, 1e-4, &format!("gemm_q grouped {} k={k}", q.label()));
+            assert_close(&read_f32(&sub, &yb), &want, tol.0, tol.1, &format!("gemm_q grouped {} k={k} f16={f16_in}", q.label()));
 
             // The grouping itself: counts, exclusive offsets, every slot listed under its expert.
             let g = read_u32(&sub, &grp);
@@ -496,5 +517,6 @@ fn gemm_q_dense_and_grouped() {
             }
             assert!(seen.iter().all(|&b| b));
         }
+    }
     }
 }

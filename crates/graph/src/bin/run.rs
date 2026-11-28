@@ -25,6 +25,7 @@ fn main() -> Result<()> {
     let mut show_top = 0usize;
     let mut tuned = true;
     let mut profile = false;
+    let mut bench = 0usize;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
@@ -39,10 +40,11 @@ fn main() -> Result<()> {
             "--top" => show_top = value()?.parse()?,
             "--no-tuned" => tuned = false,
             "--profile" => profile = true,
+            "--bench" => bench = value()?.parse()?,
             "-h" | "--help" => {
                 println!(
                     "usage: vulkan-llm-run --model <file.gguf> [--prompt <text>] [--chat] [-n N] \
-                     [--ctx LEN] [--batch N] [--ids] [--top K] [--no-tuned] [--profile]"
+                     [--ctx LEN] [--batch N] [--ids] [--top K] [--no-tuned] [--profile] [--bench N]"
                 );
                 return Ok(());
             }
@@ -90,6 +92,32 @@ fn main() -> Result<()> {
     );
     let session_max_batch = cfg.max_batch as usize;
     let mut session = Session::new(&ctx, &model, &profiles, cfg)?;
+    if bench > 0 {
+        // Prefill benchmark like llama-bench: one warm-up (the GPU idles at low clocks while
+        // the model loads), then `bench` timed runs from position 0; report the median.
+        let mut wall = Vec::new();
+        let mut gpu = Vec::new();
+        for i in 0..=bench {
+            session.reset();
+            let t = Instant::now();
+            session.forward(&ids)?;
+            if i > 0 {
+                wall.push(t.elapsed().as_secs_f64());
+                gpu.push(session.last_gpu_ns.unwrap_or(0.0) / 1e9);
+            }
+        }
+        wall.sort_by(f64::total_cmp);
+        gpu.sort_by(f64::total_cmp);
+        let (w, g) = (wall[wall.len() / 2], gpu[gpu.len() / 2]);
+        eprintln!(
+            "prefill bench: {} tokens × {bench} runs, median {:.1} ms ({:.1} tok/s; GPU {:.1} tok/s)",
+            ids.len(),
+            w * 1e3,
+            ids.len() as f64 / w,
+            ids.len() as f64 / g
+        );
+        session.reset();
+    }
     if profile && ids.len() > 1 {
         let rows = session.profile_forward(&ids)?;
         session.reset();

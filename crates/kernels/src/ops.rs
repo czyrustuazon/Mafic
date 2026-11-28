@@ -52,10 +52,15 @@ const ARGMAX_WG: u32 = 1024;
 /// Split-KV attention: KV slices per (token, kv head). Fixed so the grid does not depend on
 /// the step (reusable decode command buffer); empty slices cost one tiny workgroup.
 const ATTN_SPLITS: u32 = 32;
+/// Chunks of at least this many query tokens use the query-block (prefill) attention.
+const ATTN_PREFILL_MIN: u32 = 16;
 /// Prefill GEMM tiles (scalar FP32; 256 threads). Grouped MoE tiles are shorter in M:
 /// at 512 tokens × top-8 over 128 experts an expert sees ~32 rows.
 const GEMM_Q_DENSE: GemmConfig = GemmConfig { bm: 64, bn: 64, bk: 32, tm: 4, tn: 4 };
 const GEMM_Q_GROUPED: GemmConfig = GemmConfig { bm: 32, bn: 64, bk: 32, tm: 2, tn: 4 };
+/// Tensor-core GEMM tile (fixed in gemm_qcm.glsl; tm/tn unused).
+const GEMM_CM: GemmConfig = GemmConfig { bm: 64, bn: 128, bk: 32, tm: 1, tn: 1 };
+const GEMM_CM_GROUPED: GemmConfig = GemmConfig { bm: 32, bn: 128, bk: 32, tm: 1, tn: 1 };
 
 fn ew_groups(n: u32) -> u32 {
     n.div_ceil(EW_WG).clamp(1, EW_MAX_GROUPS)
@@ -115,6 +120,7 @@ pub struct Ops<'a> {
     attention: Pipeline<'a>,
     attn_split: Pipeline<'a>,
     attn_merge: Pipeline<'a>,
+    attn_prefill: Pipeline<'a>,
     moe_route: Pipeline<'a>,
     swiglu: Pipeline<'a>,
     add: Pipeline<'a>,
@@ -125,6 +131,9 @@ pub struct Ops<'a> {
     swiglu_fused: Pipeline<'a>,
     /// Prefill GEMM per weight type: [dense tile, grouped (MoE) tile].
     gemm_q: [[Pipeline<'a>; 2]; 3],
+    /// Tensor-core prefill GEMM per weight type, [dense 64×128, grouped 32×128], when the device has
+    /// cooperative matrices; used instead of `gemm_q` for dense and grouped.
+    gemm_cm: Option<[[Pipeline<'a>; 2]; 3]>,
     moe_group: Pipeline<'a>,
 }
 
@@ -200,6 +209,7 @@ impl<'a> Ops<'a> {
             attention: row("attention", 6, 20)?,
             attn_split: pipeline(ctx, "attn_split", 5, 16, &[], true, 128)?,
             attn_merge: pipeline(ctx, "attn_merge", 2, 4, &[], false, 128)?,
+            attn_prefill: pipeline(ctx, "attn_prefill", 5, 16, &[], false, 128)?,
             moe_route: row("moe_route", 3, 12)?,
             swiglu: ew("swiglu", 3, 4)?,
             add: ew("add", 2, 4)?,
@@ -209,6 +219,16 @@ impl<'a> Ops<'a> {
             qk_norm_rope: pipeline(ctx, "qk_norm_rope", 9, 16, &[], true, 64)?,
             swiglu_fused: ew("swiglu_fused", 2, 8)?,
             gemm_q: [gq("gemm_q_f32")?, gq("gemm_q_q4k")?, gq("gemm_q_q6k")?],
+            gemm_cm: if ctx.coopmat_f16 {
+                let p = |name: &str| pipeline(ctx, name, 4, 24, &[], true, 256);
+                Some([
+                    [p("gemm_qcm_f32")?, p("gemm_qcm_g_f32")?],
+                    [p("gemm_qcm_q4k")?, p("gemm_qcm_g_q4k")?],
+                    [p("gemm_qcm_q6k")?, p("gemm_qcm_g_q6k")?],
+                ])
+            } else {
+                None
+            },
             moe_group: pipeline(ctx, "moe_group", 2, 16, &[], false, 1024)?,
         })
     }
@@ -380,6 +400,15 @@ impl<'a> Ops<'a> {
         let need = Self::attention_scratch_floats(tokens, heads, head_dim, ctx_len) * 4;
         ensure!(scores.range >= need, "attention: scores scratch {} B < {need} B", scores.range);
         let scale = 1.0 / (head_dim as f32).sqrt();
+        if head_dim == 128 && tokens >= ATTN_PREFILL_MIN {
+            let set = arena.bind(&self.attn_prefill, &[q, k_cache, v_cache, out, positions])?;
+            return rec.dispatch(
+                &self.attn_prefill,
+                set,
+                [tokens.div_ceil(16), heads, 1],
+                &push(&[tokens, heads, kv_heads, scale.to_bits()]),
+            );
+        }
         if head_dim == 128 && heads / kv_heads <= 8 {
             let set = arena.bind(&self.attn_split, &[q, k_cache, v_cache, scores, positions])?;
             rec.dispatch(
@@ -541,17 +570,34 @@ impl<'a> Ops<'a> {
         accumulate: bool,
     ) -> Result<()> {
         ensure!(k as usize % QK == 0, "gemm_q: K={k} must be a multiple of {QK}");
-        let (p, cfg) = match groups {
-            None => (&self.gemm_q[qi(q)][0], GEMM_Q_DENSE),
-            Some(_) => (&self.gemm_q[qi(q)][1], GEMM_Q_GROUPED),
+        let (p, cfg) = match (&self.gemm_cm, groups) {
+            (Some(cm), None) => (&cm[qi(q)][0], GEMM_CM),
+            (Some(cm), Some(_)) => (&cm[qi(q)][1], GEMM_CM_GROUPED),
+            (None, None) => (&self.gemm_q[qi(q)][0], GEMM_Q_DENSE),
+            (None, Some(_)) => (&self.gemm_q[qi(q)][1], GEMM_Q_GROUPED),
         };
         let (g, experts) = groups.unwrap_or((w, 0));
         let set = arena.bind(p, &[w, a, c, g])?;
         let grid = match groups {
             None => [n.div_ceil(cfg.bn), m.div_ceil(cfg.bm), 1],
-            Some(_) => [n.div_ceil(cfg.bn), moe_tile_cap(m, experts), 1],
+            Some(_) => [n.div_ceil(cfg.bn), moe_tile_cap(m, experts, self.grouped_bm()), 1],
         };
         rec.dispatch(p, set, grid, &push(&[m, n, k, x_div, experts, accumulate as u32]))
+    }
+
+    /// Rows per grouped-GEMM tile (the tile list from moe_group must match the GEMM used).
+    fn grouped_bm(&self) -> u32 {
+        if self.gemm_cm.is_some() { GEMM_CM_GROUPED.bm } else { GEMM_Q_GROUPED.bm }
+    }
+
+    /// Use the scalar FP32 prefill GEMM even on tensor-core devices (tests, A/B).
+    pub fn disable_coopmat(&mut self) {
+        self.gemm_cm = None;
+    }
+
+    /// Whether prefill GEMMs run on tensor cores (cooperative matrix).
+    pub fn uses_coopmat(&self) -> bool {
+        self.gemm_cm.is_some()
     }
 
     /// Group `slots` MoE slots by expert: `grp` (sized by [`moe_group_words`]) = counts[E] |
@@ -559,7 +605,7 @@ impl<'a> Ops<'a> {
     pub fn moe_group(&self, rec: &mut Recorder, arena: &mut DescriptorArena, ids: BufferRange, grp: BufferRange, slots: u32, n_expert: u32) -> Result<()> {
         ensure!(n_expert <= 256, "moe_group: at most 256 experts");
         let set = arena.bind(&self.moe_group, &[ids, grp])?;
-        rec.dispatch(&self.moe_group, set, [1, 1, 1], &push(&[slots, n_expert, GEMM_Q_GROUPED.bm, moe_tile_cap(slots, n_expert)]))
+        rec.dispatch(&self.moe_group, set, [1, 1, 1], &push(&[slots, n_expert, self.grouped_bm(), moe_tile_cap(slots, n_expert, self.grouped_bm())]))
     }
 
     pub fn ctx(&self) -> &'a DeviceContext {
@@ -583,11 +629,12 @@ pub fn rope_table(ctx_len: u32, head_dim: u32, base: f64) -> Vec<[f32; 2]> {
 
 /// Tile-list capacity for grouped GEMM over `slots` slots: every expert's last tile may be
 /// partial, so at most ceil(slots / BM) + E tiles.
-fn moe_tile_cap(slots: u32, n_expert: u32) -> u32 {
-    slots.div_ceil(GEMM_Q_GROUPED.bm) + n_expert
+fn moe_tile_cap(slots: u32, n_expert: u32, bm: u32) -> u32 {
+    slots.div_ceil(bm) + n_expert
 }
 
 /// u32 words of the [`Ops::moe_group`] output buffer.
 pub fn moe_group_words(slots: u32, n_expert: u32) -> u64 {
-    2 * n_expert as u64 + slots as u64 + moe_tile_cap(slots, n_expert) as u64
+    // Sized for the smallest grouped tile height (the scalar kernel), which needs the most.
+    2 * n_expert as u64 + slots as u64 + moe_tile_cap(slots, n_expert, GEMM_Q_GROUPED.bm) as u64
 }

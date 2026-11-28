@@ -184,7 +184,7 @@ Refs: [workstreams/memory-orchestration.md](workstreams/memory-orchestration.md)
 
 Prioritize in order when prior phase exit gates hold:
 
-1. **Prefill fast path**: `VK_KHR_cooperative_matrix` GEMM variants (4090 tensor cores, RDNA3 WMMA), then blocked FMHA / flash-style attention; autotune block sizes.
+1. **Prefill fast path**: `VK_KHR_cooperative_matrix` GEMM variants (4090 tensor cores, RDNA3 WMMA), then blocked FMHA / flash-style attention; autotune block sizes. **First pass landed 2026-11-28** (`gemm_qcm` f16→f32 coopmat, `attn_prefill` scalar query blocks): 30B prefill 3329 tok/s warm (llama.cpp CUDA 9613); remaining: staging-bound GEMM, tensor-core attention, block-size autotune.
 2. **More quants**: Q5_K, Q8_0, IQ quants as demand dictates; `VK_KHR_shader_integer_dot_product` variants.
 3. **More MoE / GQA variants**: basic MoE (Qwen3-30B-A3B) is now in Phase 2. Later: shared experts, other routers (DeepSeek, Qwen3.x MoE), and smarter expert caching informed by M13.
 4. **Multi-GPU**: copy-engine staging first; true collectives last.

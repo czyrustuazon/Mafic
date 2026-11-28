@@ -19,6 +19,9 @@ pub struct DeviceContext {
     pub transfer: Option<TransferQueue>,
     pub properties: vk::PhysicalDeviceProperties,
     pub summary: PhysicalDeviceSummary,
+    /// VK_KHR_cooperative_matrix enabled with an f16 × f16 → f32, 16×16×16, subgroup-scope
+    /// configuration (tensor cores). Off with VULKAN_LLM_NO_COOPMAT=1.
+    pub coopmat_f16: bool,
     /// Present when `VULKAN_LLM_VALIDATION=1` and the validation layer is installed.
     debug_messenger: Option<DebugMessenger>,
 }
@@ -137,17 +140,23 @@ impl DeviceContext {
         // hostQueryReset: transfer-only queues can't record vkCmdResetQueryPool, so timed
         // copies on the copy engine reset their timestamp queries from the host.
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default().host_query_reset(true);
+        let coopmat_f16 = probe_coopmat_f16(&entry, &instance, physical_device.handle);
+        let mut coopmat_features = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+        let mut device_exts: Vec<*const std::ffi::c_char> = Vec::new();
+        if coopmat_f16 {
+            features12 = features12.shader_float16(true).vulkan_memory_model(true).vulkan_memory_model_device_scope(true);
+            device_exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
+        }
 
         let device = unsafe {
+            let info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queue_infos)
+                .enabled_extension_names(&device_exts)
+                .push_next(&mut features13)
+                .push_next(&mut features12);
+            let info = if coopmat_f16 { info.push_next(&mut coopmat_features) } else { info };
             instance
-                .create_device(
-                    physical_device.handle,
-                    &vk::DeviceCreateInfo::default()
-                        .queue_create_infos(&queue_infos)
-                        .push_next(&mut features13)
-                        .push_next(&mut features12),
-                    None,
-                )
+                .create_device(physical_device.handle, &info, None)
                 .context("create logical device")?
         };
 
@@ -174,6 +183,7 @@ impl DeviceContext {
             transfer,
             properties,
             summary,
+            coopmat_f16,
             debug_messenger,
         })
     }
@@ -394,5 +404,46 @@ fn query_summary(
         device_id: properties.device_id,
         subgroup_size: subgroup.subgroup_size,
         max_compute_shared_memory_size: properties.limits.max_compute_shared_memory_size,
+    })
+}
+/// Whether the device can run the tensor-core GEMM: VK_KHR_cooperative_matrix with a
+/// subgroup-scope f16 × f16 → f32 16×16×16 configuration, plus shaderFloat16 and the Vulkan
+/// memory model with device scope (glslang emits both for cooperative matrices).
+fn probe_coopmat_f16(entry: &Entry, instance: &Instance, pdev: vk::PhysicalDevice) -> bool {
+    if std::env::var("VULKAN_LLM_NO_COOPMAT").is_ok_and(|v| v == "1") {
+        return false;
+    }
+    let has_ext = unsafe { instance.enumerate_device_extension_properties(pdev) }
+        .map(|exts| {
+            exts.iter().any(|e| {
+                e.extension_name_as_c_str().is_ok_and(|n| n == ash::khr::cooperative_matrix::NAME)
+            })
+        })
+        .unwrap_or(false);
+    if !has_ext {
+        return false;
+    }
+    let mut cm = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+    let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+    let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut cm).push_next(&mut f12);
+    unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
+    if cm.cooperative_matrix != vk::TRUE
+        || f12.shader_float16 != vk::TRUE
+        || f12.vulkan_memory_model != vk::TRUE
+        || f12.vulkan_memory_model_device_scope != vk::TRUE
+    {
+        return false;
+    }
+    let loader = ash::khr::cooperative_matrix::Instance::new(entry, instance);
+    let props = unsafe { loader.get_physical_device_cooperative_matrix_properties(pdev) }.unwrap_or_default();
+    props.iter().any(|p| {
+        p.m_size == 16
+            && p.n_size == 16
+            && p.k_size == 16
+            && p.a_type == vk::ComponentTypeKHR::FLOAT16
+            && p.b_type == vk::ComponentTypeKHR::FLOAT16
+            && p.c_type == vk::ComponentTypeKHR::FLOAT32
+            && p.result_type == vk::ComponentTypeKHR::FLOAT32
+            && p.scope == vk::ScopeKHR::SUBGROUP
     })
 }
