@@ -1,9 +1,20 @@
 # Handoff — next session
 
 **Date scaffolded:** 2026-11-20  
-**Milestone status (2026-11-28):** **M0/M1a, M2, M3 closed on both boxes. M2b closed on the 4090; the M13 scenario is locked. M4 (GEMM + GEMV) closed on the 4090; 680M re-run pending.** Next on the critical path: **M4a autotune CLI**.
+**Milestone status (2026-11-28):** **M0/M1a, M2, M3 closed on both boxes. M2b closed on the 4090; the M13 scenario is locked. M4 (GEMM + GEMV) and M4a (autotune CLI) closed on the 4090; 680M re-runs pending.** Next on the critical path: **M4b profile loader**.
 
-## ▶ Resume here (2026-11-28, after M4)
+## ▶ Resume here (2026-11-28, after M4a)
+
+**M4a done on the 4090.** The DB is [profiles/autotune/nvidia-geforce-rtx-4090-2684.json](../profiles/autotune/nvidia-geforce-rtx-4090-2684.json) (26 rows: GEMV 7 shapes + GEMM 6 shapes, × f16/f32). Schema and run line: [strategy/autotuning.md § As implemented](strategy/autotuning.md#as-implemented-m4a-2026-11-28).
+
+- `cargo run --release -p vulkan-llm-tune -- --kernel all --grid small` takes ~2 min on the 4090 (GEMV 20 configs, GEMM 142). `--dry-run` lists the grid and shapes. `--grid full` = 42 / 200.
+- Every config is checked against the CPU (outputs NaN-poisoned first); 0 failures. Re-running a shape reproduces the winner within 0.5%.
+- **GEMM gains 1.14–2.46× over the default tile** (best 27.7 TFLOP/s attn_q at 128×128×8 t8×2; small-N router/KV want 32×32×8 t2×2). **GEMV gains ≤1.26×**: it is already at ~850–980 GB/s on large shapes.
+- The M4 "f32 lm_head only 466 GB/s" was a warm-up artifact: with the protocol's 10 warm-ups it is 979 GB/s. The M4 bench binary only does 1 warm-up; trust tune numbers.
+
+**Next: M4b.** The runtime/kernels side reads `profiles/autotune/<slug>.json`, drops rows whose `fingerprint` or `spv_hash` don't match the running device/SPIR-V, picks the exact `shape_bucket` (else the nearest shape by log-distance on M/N/K, same kernel+dtype), and falls back to `GemvConfig::default()` / `GemmConfig::default()` (= YAML seed). Wire it into `vulkan-llm-matmul` (`--tuned`) so the bench proves the loader. Then **M5** roofline rows. Also owed: re-run M4 + M4a on the 680M.
+
+### M4 summary (2026-11-28)
 
 **M4 done on the 4090** (details in [§6](#6-m4--m4a--gemmgemv--autotune-critical-path) and RESULTS):
 
@@ -11,7 +22,7 @@
 - All Qwen3-30B-A3B shapes match the CPU (f16 + f32 weights, two configs each, ragged edges); validation-clean.
 - GEMV f16 lm_head: **970 GB/s from DRAM (~96% of peak)**, so the "GEMV ≥70% of DRAM BW" exit gate is met on large shapes. GEMM scalar FP32: 12–21 TFLOP/s depending on tile. The best tile varies by shape, which is M4a's job.
 
-**Next:** M4a: `vulkan-llm-tune -- --kernel gemm|gemv --grid small` sweeps `GemmConfig`/`GemvConfig` (≤200 configs) over the `shapes::QWEN3_30B_A3B` set, writes `profiles/autotune/<device>.json` keyed by fingerprint + `spv_hash`. Then re-run M4 on the 680M (32 KiB shared limit: the default GEMM tile uses 8 KiB, fine).
+(M4a has since been done: see Resume here above.)
 
 ### M2b summary (2026-11-28)
 
@@ -120,7 +131,7 @@ M4 doesn't depend on M2b's answer (M2b picks the M13 scenario for Phase 3), so s
   - Test data are multiples of 1/256 (exact in f16), so f16 and f32 variants see identical numbers. Tolerance: 4·√K·ε·Σ|a·b|.
   - GEMV timing rotates ≥256 MiB of weight copies so numbers come from DRAM, not the 72 MiB L2.
   - Perf levers for M4a/M5: GEMM shared-store bank conflicts (K-major tiles, no padding), scalar loads, too few workgroups for small N (router/KV: split-K), small GEMVs latency-bound (fuse/batch in M6/M7). Open question: f32 lm_head GEMV only 466 GB/s vs 970 for f16.
-- [ ] `tune` crate gets a `[[bin]]`: `cargo run -p vulkan-llm-tune -- --kernel gemm --grid small` → `profiles/autotune/<device>.json`.
+- [x] `tune` crate gets a `[[bin]]`: `cargo run --release -p vulkan-llm-tune -- --kernel gemm --grid small` → `profiles/autotune/<device>.json` (4090, 2026-11-28).
 - [ ] Loader in `runtime` picks profile by device fingerprint ([strategy/autotuning.md](strategy/autotuning.md)).
 
 Do **not** start GGUF or paging until **M4b** (loader reads autotune DB) works.
@@ -136,8 +147,9 @@ Do **not** start GGUF or paging until **M4b** (loader reads autotune DB) works.
 DONE         → M1 smoke, M1a validation, M2 dossier, M3 subgroup reduce + timers (680M)
 DONE         → M2b wedge feasibility (4090), M13 scenario locked
 DONE         → M4 GEMM/GEMV (4090; 680M re-run pending)
-YOU ARE HERE → M4a tune CLI
-Next gate    → M4a tune CLI → M4b profile loader
+DONE         → M4a tune CLI (4090)
+YOU ARE HERE → M4b profile loader
+Next gate    → M4b profile loader → M5 roofline
 Critical     → M4b profile loader → M6–M9 decode → M10–M12 residency → M13 VRAM wedge
 ```
 
@@ -192,11 +204,11 @@ Solo standalone runtime: **autotuned Vulkan LLM inference** with **PCIe residenc
 
 **At the mini PC (680M):**
 
-1. Re-run M4 there: `cargo test --release -p vulkan-llm-kernels` and `vulkan-llm-matmul` (with `VULKAN_LLM_VALIDATION=1` once); add a RESULTS row. The f32 lm_head weights are 1.24 GB, under the 680M's 2 GiB buffer cap.
+1. Re-run M4 + M4a there: `cargo test --release -p vulkan-llm-kernels`, `vulkan-llm-matmul` (with `VULKAN_LLM_VALIDATION=1` once), then `vulkan-llm-tune -- --kernel all --grid small` and commit `profiles/autotune/amd-radeon-tm-graphics-1681.json`; add RESULTS rows. The f32 lm_head weights are 1.24 GB, under the 680M's 2 GiB buffer cap.
 
 **At the 4090 desktop:**
 
 1. ~~Dossier, validated reduce + tests, PCIe probe~~ ✓ (2026-11-27). ~~M2b~~ ✓, ~~M4~~ ✓ (2026-11-28).
-2. **M4a** autotune CLI (see [Resume here](#-resume-here-2026-11-28-after-m4)). Owed: Vulkan llama.cpp re-run.
+2. ~~M4a~~ ✓. **M4b** profile loader (see [Resume here](#-resume-here-2026-11-28-after-m4a)). Owed: Vulkan llama.cpp re-run.
 
 Note: `git fetch` over SSH failed from this box on 2026-11-27 (access rights), so push from somewhere that has the key.

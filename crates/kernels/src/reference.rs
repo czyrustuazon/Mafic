@@ -99,13 +99,21 @@ fn parallel_rows(items: &[usize], out: &mut Reference, f: impl Fn(usize) -> (f64
 }
 
 /// Worst ratio of |gpu − ref| to the allowed error (≤ 1 passes). The bound is a
-/// random-walk f32-accumulation estimate: 4·√K·ε·Σ|a·b| + 1e-6.
+/// random-walk f32-accumulation estimate: 4·√K·ε·Σ|a·b| + 1e-6. A non-finite GPU value
+/// (e.g. a NaN-poisoned output the kernel never wrote) counts as infinite error.
 pub fn worst_error_ratio(gpu: &[f32], reference: &Reference, k: usize) -> f64 {
+    assert_eq!(gpu.len(), reference.values.len(), "output/reference length mismatch");
     let scale = 4.0 * (k as f64).sqrt() * f32::EPSILON as f64;
     gpu.iter()
         .zip(&reference.values)
         .zip(&reference.abs_sums)
-        .map(|((&g, &r), &abs)| (g as f64 - r).abs() / (scale * abs + 1e-6))
+        .map(|((&g, &r), &abs)| {
+            if g.is_finite() {
+                (g as f64 - r).abs() / (scale * abs + 1e-6)
+            } else {
+                f64::INFINITY
+            }
+        })
         .fold(0.0, f64::max)
 }
 
@@ -128,6 +136,13 @@ mod tests {
             assert!((-1.0..=1.0).contains(&v));
             f32_to_f16_exact(v);
         }
+    }
+
+    #[test]
+    fn unwritten_outputs_fail_the_check() {
+        let r = Reference { values: vec![1.0, 2.0], abs_sums: vec![1.0, 2.0] };
+        assert!(worst_error_ratio(&[1.0, f32::NAN], &r, 4).is_infinite());
+        assert!(worst_error_ratio(&[1.0, 2.0], &r, 4) <= 1.0);
     }
 
     #[test]

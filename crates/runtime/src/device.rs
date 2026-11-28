@@ -183,6 +183,20 @@ impl DeviceContext {
         self.debug_messenger.is_some()
     }
 
+    /// `vendor:device:driver_version` (hex), same as the dossier's `fingerprint`. Autotune
+    /// rows are only valid for the fingerprint they were measured on.
+    pub fn fingerprint(&self) -> String {
+        format!(
+            "{:04x}:{:04x}:{:08x}",
+            self.properties.vendor_id, self.properties.device_id, self.properties.driver_version
+        )
+    }
+
+    /// Filename stem shared by `profiles/device/` and `profiles/autotune/`.
+    pub fn slug(&self) -> String {
+        crate::dossier::slugify(&self.device_name().to_string_lossy(), self.properties.device_id)
+    }
+
     pub fn device_name(&self) -> &CStr {
         unsafe { CStr::from_ptr(self.properties.device_name.as_ptr()) }
     }

@@ -7,4 +7,7 @@ pub mod matmul;
 pub mod reference;
 pub mod shapes;
 
-pub use matmul::{run_gemm, run_gemv, Check, GemmConfig, GemvConfig, MatmulRun, WeightType};
+pub use matmul::{
+    run_gemm, run_gemv, Check, GemmConfig, GemmProblem, GemvConfig, GemvProblem, MatmulRun,
+    Timing, WeightType,
+};

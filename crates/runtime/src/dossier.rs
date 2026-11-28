@@ -663,7 +663,7 @@ fn decode_driver_version(vendor_id: u32, v: u32) -> String {
     }
 }
 
-fn slugify(name: &str, device_id: u32) -> String {
+pub(crate) fn slugify(name: &str, device_id: u32) -> String {
     let mut slug = String::new();
     for ch in name.chars() {
         if ch.is_ascii_alphanumeric() {
