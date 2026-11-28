@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use vulkan_llm_gguf::{GgmlType, GgufFile, TensorInfo};
 use vulkan_llm_kernels::quant::{QType, QK};
-use vulkan_llm_runtime::{DeviceBuffer, DeviceContext, MemClass, Submitter};
+use vulkan_llm_runtime::{fmt_bytes, AsRange, BufferRange, DeviceBuffer, DeviceContext, HostBuffer, MemClass, Submitter};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arch {
@@ -89,13 +89,37 @@ impl ModelConfig {
     }
 }
 
-/// A weight on the device. For matrices, `n` rows of `k` (ggml dims `[k, n, experts]`).
+/// Where a weight's bytes live: VRAM, or (M11) pinned system memory that the GPU either
+/// reads directly over PCIe (batch-1 decode touches only the routed experts) or copies into
+/// a VRAM slot before use (prefill / batches touch most experts).
+pub enum WeightBuf<'a> {
+    Device(DeviceBuffer<'a>),
+    Host(HostBuffer<'a>),
+}
+
+/// A weight. For matrices, `n` rows of `k` (ggml dims `[k, n, experts]`).
 pub struct Weight<'a> {
     pub q: QType,
-    pub buf: DeviceBuffer<'a>,
+    pub buf: WeightBuf<'a>,
     pub k: u32,
     pub n: u32,
     pub experts: u32,
+    /// Bytes of tensor data (the allocation may be padded).
+    pub bytes: u64,
+}
+
+impl Weight<'_> {
+    /// The whole buffer, wherever it lives (shaders can bind host-visible memory too).
+    pub fn range(&self) -> BufferRange {
+        match &self.buf {
+            WeightBuf::Device(b) => b.whole(),
+            WeightBuf::Host(b) => b.whole(),
+        }
+    }
+
+    pub fn is_host(&self) -> bool {
+        matches!(self.buf, WeightBuf::Host(_))
+    }
 }
 
 pub enum Ffn<'a> {
@@ -140,6 +164,95 @@ pub struct Model<'a> {
     pub output_norm: Weight<'a>,
     pub output: Weight<'a>,
     pub weight_bytes: u64,
+    /// M11: which expert layers live in pinned host memory.
+    pub plan: ResidencyPlan,
+    /// VRAM slots streamed expert layers are copied into (empty when nothing streams).
+    pub slots: Vec<DeviceBuffer<'a>>,
+    /// Alignment of tensor offsets inside a slot ([`slot_offsets`]).
+    pub slot_align: u64,
+}
+
+impl Layer<'_> {
+    /// MoE expert tensors in slot order (gate|up or gate, up; then down); empty if dense.
+    pub fn expert_weights(&self) -> Vec<&Weight<'_>> {
+        match &self.ffn {
+            Ffn::Moe { gate_up, down, .. } => gate_up.weights().into_iter().chain([down]).collect(),
+            Ffn::Dense { .. } => Vec::new(),
+        }
+    }
+
+    /// Whether this layer's experts live in pinned host memory.
+    pub fn streamed(&self) -> bool {
+        self.expert_weights().first().is_some_and(|w| w.is_host())
+    }
+}
+
+/// Streamed expert layers are copied into one of this many VRAM slots (two, so M12 can fill
+/// one while the other is in use).
+pub const N_SLOTS: usize = 2;
+
+/// Byte offset of each tensor inside a slot, aligned for binding as a storage buffer.
+pub fn slot_offsets(sizes: &[u64], align: u64) -> (Vec<u64>, u64) {
+    let mut offs = Vec::with_capacity(sizes.len());
+    let mut at = 0u64;
+    for &s in sizes {
+        offs.push(at);
+        at = (at + s).next_multiple_of(align);
+    }
+    (offs, at)
+}
+
+/// M11 residency decision: which MoE expert layers stay in pinned host memory so that the
+/// model plus `reserve` bytes (KV cache, scratch) fit the VRAM budget. Everything else is
+/// resident. Expert layers are the only candidates: they are ~94% of Qwen3-30B-A3B, and a
+/// batch-1 token only touches 8 of 128 experts, so streaming them costs the least.
+#[derive(Debug, Clone, Default)]
+pub struct ResidencyPlan {
+    /// Layer indices whose expert tensors stream, ascending.
+    pub streamed: Vec<u32>,
+    pub resident_bytes: u64,
+    pub streamed_bytes: u64,
+    /// Size of one VRAM slot (largest streamed layer, with alignment).
+    pub slot_bytes: u64,
+}
+
+impl ResidencyPlan {
+    pub fn compute(cfg: &ModelConfig, g: &GgufFile, free: u64, reserve: u64, align: u64) -> Result<Self> {
+        let size = |name: &str| g.tensor(name).and_then(TensorInfo::bytes).unwrap_or(0);
+        let total: u64 = g.tensors.iter().filter_map(TensorInfo::bytes).sum();
+        let need = total + reserve;
+        if need <= free {
+            return Ok(Self { resident_bytes: total, ..Default::default() });
+        }
+        ensure!(cfg.arch == Arch::Qwen3Moe, "weights ({}) + reserve ({}) exceed the VRAM budget ({} free) and only MoE expert layers can stream", fmt_bytes(total), fmt_bytes(reserve), fmt_bytes(free));
+        // Per-layer expert bytes and slot size.
+        let mut layers: Vec<(u32, u64, u64)> = (0..cfg.n_layer)
+            .map(|i| {
+                let p = |s: &str| format!("blk.{i}.{s}.weight");
+                let parts = [size(&p("ffn_gate_exps")), size(&p("ffn_up_exps")), size(&p("ffn_down_exps"))];
+                // The fused gate|up is one tensor in the slot.
+                let (_, slot) = slot_offsets(&[parts[0] + parts[1], parts[2]], align);
+                (i, parts.iter().sum::<u64>(), slot)
+            })
+            .collect();
+        // Largest layers first: frees the budget with the fewest streamed layers.
+        layers.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let (mut streamed, mut freed, mut slot) = (Vec::new(), 0u64, 0u64);
+        for &(i, bytes, s) in &layers {
+            streamed.push(i);
+            freed += bytes;
+            slot = slot.max(s);
+            if need - freed + slot * N_SLOTS as u64 <= free {
+                streamed.sort();
+                return Ok(Self { streamed, resident_bytes: total - freed, streamed_bytes: freed, slot_bytes: slot });
+            }
+        }
+        bail!(
+            "even with every expert layer streamed, the rest of the model + slots + reserve ({}) exceeds the VRAM budget ({} free)",
+            fmt_bytes(need - freed + slot * N_SLOTS as u64),
+            fmt_bytes(free)
+        )
+    }
 }
 
 fn qtype(t: &TensorInfo) -> Result<QType> {
@@ -160,83 +273,109 @@ struct Loader<'a, 'g> {
 }
 
 impl<'a> Loader<'a, '_> {
+    /// A VRAM weight buffer or (M11) a pinned host one.
+    fn alloc(&self, len: u64, host: bool, what: &str) -> Result<WeightBuf<'a>> {
+        ensure!(
+            len <= self.max_alloc,
+            "{what}: {len} bytes exceeds maxMemoryAllocationSize {} (tensor splitting not implemented yet)",
+            self.max_alloc
+        );
+        // F32 vectors (norms) may be shorter than a block; pad allocations to 16 bytes.
+        let len = len.next_multiple_of(16);
+        Ok(if host {
+            WeightBuf::Host(HostBuffer::pinned(self.ctx, len).with_context(|| format!("pin {what}"))?)
+        } else {
+            WeightBuf::Device(DeviceBuffer::new_class(self.ctx, len, MemClass::Weights).with_context(|| format!("load {what}"))?)
+        })
+    }
+
+    /// Copy `len` bytes of tensor `t` from `src` into `buf` at `dst`.
+    fn fill(&self, buf: &mut WeightBuf<'a>, t: &TensorInfo, src: u64, dst: u64, len: u64) -> Result<()> {
+        match buf {
+            WeightBuf::Host(h) => self.g.read_range(t, src, &mut h.bytes_mut()[dst as usize..(dst + len) as usize]),
+            WeightBuf::Device(d) => {
+                const CHUNK: u64 = 64 << 20;
+                let mut tmp = vec![0u8; CHUNK.min(len) as usize];
+                let mut off = 0;
+                while off < len {
+                    let n = CHUNK.min(len - off) as usize;
+                    self.g.read_range(t, src + off, &mut tmp[..n])?;
+                    self.sub.upload_at(d, dst + off, &tmp[..n])?;
+                    off += n as u64;
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn load(&mut self, name: &str) -> Result<Weight<'a>> {
-        let t = self.g.tensor(name).with_context(|| format!("missing tensor {name}"))?;
-        let q = qtype(t)?;
+        self.load_to(name, false)
+    }
+
+    fn load_to(&mut self, name: &str, host: bool) -> Result<Weight<'a>> {
+        let t = self.g.tensor(name).with_context(|| format!("missing tensor {name}"))?.clone();
+        let q = qtype(&t)?;
         let k = t.dims[0] as u32;
         let n = t.dims.get(1).copied().unwrap_or(1) as u32;
         let experts = t.dims.get(2).copied().unwrap_or(1) as u32;
         let len = t.bytes().context("tensor size")?;
-        ensure!(
-            len <= self.max_alloc,
-            "{name}: {len} bytes exceeds maxMemoryAllocationSize {} (tensor splitting not implemented yet)",
-            self.max_alloc
-        );
-        // F32 vectors (norms) may be shorter than a block; pad allocations to 16 bytes.
-        let buf = DeviceBuffer::new_class(self.ctx, len.next_multiple_of(16), MemClass::Weights).with_context(|| format!("load {name}"))?;
-        const CHUNK: u64 = 64 << 20;
-        let mut tmp = vec![0u8; CHUNK.min(len) as usize];
-        let mut off = 0;
-        while off < len {
-            let n_bytes = CHUNK.min(len - off) as usize;
-            self.g.read_range(t, off, &mut tmp[..n_bytes])?;
-            self.sub.upload_at(&buf, off, &tmp[..n_bytes])?;
-            off += n_bytes as u64;
-        }
+        let mut buf = self.alloc(len, host, name)?;
+        self.fill(&mut buf, &t, 0, 0, len)?;
         self.bytes += len;
-        Ok(Weight { q, buf, k, n, experts })
+        Ok(Weight { q, buf, k, n, experts, bytes: len })
     }
 
     /// Load gate + up, concatenated per expert when their types and shapes match.
-    fn load_gate_up(&mut self, gate: &str, up: &str) -> Result<GateUp<'a>> {
+    fn load_gate_up(&mut self, gate: &str, up: &str, host: bool) -> Result<GateUp<'a>> {
         let tg = self.g.tensor(gate).with_context(|| format!("missing tensor {gate}"))?.clone();
         let tu = self.g.tensor(up).with_context(|| format!("missing tensor {up}"))?.clone();
         let (lg, lu) = (tg.bytes().context("tensor size")?, tu.bytes().context("tensor size")?);
         if tg.ggml_type != tu.ggml_type || tg.dims != tu.dims || lg + lu > self.max_alloc {
-            return Ok(GateUp::Separate { gate: self.load(gate)?, up: self.load(up)? });
+            return Ok(GateUp::Separate { gate: self.load_to(gate, host)?, up: self.load_to(up, host)? });
         }
         let q = qtype(&tg)?;
         let k = tg.dims[0] as u32;
         let n = tg.dims.get(1).copied().unwrap_or(1) as u32;
         let experts = tg.dims.get(2).copied().unwrap_or(1) as u32;
         let per = lg / experts as u64; // bytes of one expert's matrix
-        let buf = DeviceBuffer::new_class(self.ctx, (lg + lu).next_multiple_of(16), MemClass::Weights).with_context(|| format!("load {gate} + {up}"))?;
-        const CHUNK: u64 = 64 << 20;
-        let mut tmp = vec![0u8; CHUNK.min(per) as usize];
+        let mut buf = self.alloc(lg + lu, host, &format!("{gate} + {up}"))?;
         for e in 0..experts as u64 {
             for (i, t) in [&tg, &tu].into_iter().enumerate() {
-                let (src0, dst0) = (e * per, e * 2 * per + i as u64 * per);
-                let mut off = 0;
-                while off < per {
-                    let nb = CHUNK.min(per - off) as usize;
-                    self.g.read_range(t, src0 + off, &mut tmp[..nb])?;
-                    self.sub.upload_at(&buf, dst0 + off, &tmp[..nb])?;
-                    off += nb as u64;
-                }
+                self.fill(&mut buf, t, e * per, e * 2 * per + i as u64 * per, per)?;
             }
         }
         self.bytes += lg + lu;
-        Ok(GateUp::Fused(Weight { q, buf, k, n: 2 * n, experts }))
+        Ok(GateUp::Fused(Weight { q, buf, k, n: 2 * n, experts, bytes: lg + lu }))
     }
 }
 
 impl<'a> Model<'a> {
-    pub fn load(ctx: &'a DeviceContext, g: &GgufFile) -> Result<Self> {
+    /// Load the model, keeping `reserve` bytes of the VRAM budget free for the session (KV
+    /// cache, scratch; see [`crate::Session::vram_estimate`]). MoE expert layers that do not
+    /// fit go to pinned host memory ([`ResidencyPlan`]).
+    pub fn load(ctx: &'a DeviceContext, g: &GgufFile, reserve: u64) -> Result<Self> {
         let cfg = ModelConfig::from_gguf(g)?;
-        // M10: fail before reading gigabytes if the weights cannot fit the VRAM budget.
-        let need: u64 = g.tensors.iter().filter_map(|t| t.bytes()).sum();
         let free = ctx.memory.budget().saturating_sub(ctx.memory.used());
-        ensure!(
-            need <= free,
-            "model weights need {} but the VRAM budget has {} free ({}); streaming weights that \
-             do not fit is M11",
-            vulkan_llm_runtime::fmt_bytes(need),
-            vulkan_llm_runtime::fmt_bytes(free),
-            ctx.memory_report()
-        );
+        let align = ctx.properties.limits.min_storage_buffer_offset_alignment.max(256);
+        let plan = ResidencyPlan::compute(&cfg, g, free, reserve, align)?;
+        if !plan.streamed.is_empty() {
+            log::info!(
+                "residency: {} of {} expert layers stream from pinned host memory ({} host, {} resident, {} × {} slots)",
+                plan.streamed.len(),
+                cfg.n_layer,
+                fmt_bytes(plan.streamed_bytes),
+                fmt_bytes(plan.resident_bytes),
+                N_SLOTS,
+                fmt_bytes(plan.slot_bytes)
+            );
+        }
         let sub = Submitter::new(ctx)?;
         let mut l = Loader { ctx, sub: &sub, g, bytes: 0, max_alloc: ctx.max_memory_allocation_size() };
         let t0 = Instant::now();
+        let mut slots = Vec::new();
+        for _ in 0..if plan.streamed.is_empty() { 0 } else { N_SLOTS } {
+            slots.push(DeviceBuffer::new_class(ctx, plan.slot_bytes, MemClass::Staging).context("expert slot")?);
+        }
         let token_embd = l.load("token_embd.weight")?;
         let output_norm = l.load("output_norm.weight")?;
         // Tied embeddings fall back to token_embd (not the case for the Qwen3 test models).
@@ -244,15 +383,16 @@ impl<'a> Model<'a> {
         let mut layers = Vec::with_capacity(cfg.n_layer as usize);
         for i in 0..cfg.n_layer {
             let p = |s: &str| format!("blk.{i}.{s}.weight");
+            let host = plan.streamed.contains(&i);
             let ffn = match cfg.arch {
                 Arch::Qwen3 => Ffn::Dense {
-                    gate_up: l.load_gate_up(&p("ffn_gate"), &p("ffn_up"))?,
+                    gate_up: l.load_gate_up(&p("ffn_gate"), &p("ffn_up"), false)?,
                     down: l.load(&p("ffn_down"))?,
                 },
                 Arch::Qwen3Moe => Ffn::Moe {
                     router: l.load(&p("ffn_gate_inp"))?,
-                    gate_up: l.load_gate_up(&p("ffn_gate_exps"), &p("ffn_up_exps"))?,
-                    down: l.load(&p("ffn_down_exps"))?,
+                    gate_up: l.load_gate_up(&p("ffn_gate_exps"), &p("ffn_up_exps"), host)?,
+                    down: l.load_to(&p("ffn_down_exps"), host)?,
                 },
             };
             layers.push(Layer {
@@ -275,7 +415,7 @@ impl<'a> Model<'a> {
             weight_bytes as f64 / (1u64 << 30) as f64,
             t0.elapsed().as_secs_f64()
         );
-        Ok(Self { cfg, token_embd, layers, output_norm, output, weight_bytes })
+        Ok(Self { cfg, token_embd, layers, output_norm, output, weight_bytes, plan, slots, slot_align: align })
     }
 
     /// Every (type, n, k) the forward pass runs through `gemv_q`, for tuned pipelines.
@@ -301,5 +441,18 @@ impl<'a> Model<'a> {
         v.sort_by_key(|&(q, n, k)| (q as u8, n, k));
         v.dedup();
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slot_offsets;
+
+    #[test]
+    fn slot_layout_aligned() {
+        let (offs, total) = slot_offsets(&[1000, 300, 256], 256);
+        assert_eq!(offs, vec![0, 1024, 1536]);
+        assert_eq!(total, 1792);
+        assert_eq!(slot_offsets(&[], 256), (vec![], 0));
     }
 }

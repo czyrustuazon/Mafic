@@ -20,7 +20,8 @@ use vulkan_llm_runtime::{
     Submitter,
 };
 
-use crate::model::{Ffn, GateUp, Model, Weight};
+use crate::model::{slot_offsets, Ffn, GateUp, Model, Weight};
+use vulkan_llm_kernels::quant::QType;
 
 pub struct SessionConfig {
     /// KV cache length (max positions).
@@ -112,6 +113,28 @@ fn f32_buf<'a>(ctx: &'a DeviceContext, floats: u64) -> Result<DeviceBuffer<'a>> 
 }
 
 impl<'a, 'm> Session<'a, 'm> {
+    /// Device-local bytes [`Session::new`] will allocate for `c` under `cfg` (KV cache,
+    /// RoPE table, scratch), so [`Model::load`] can keep them free in the VRAM budget.
+    /// Includes a 64 MiB margin for driver alignment.
+    pub fn vram_estimate(c: &crate::ModelConfig, cfg: &SessionConfig) -> u64 {
+        let t = cfg.max_batch as u64;
+        let slots = t * c.n_expert_used.max(1) as u64;
+        let ffn_cols = (t * c.ffn as u64).max(slots * c.expert_ffn as u64);
+        let kv = 2 * c.n_layer as u64 * cfg.ctx_len as u64 * c.kv_dim() as u64 * 4;
+        let rope = cfg.ctx_len as u64 * c.head_dim as u64 / 2 * 8;
+        let floats = t * c.dim as u64 * 2
+            + t * c.q_dim() as u64 * 2
+            + t * c.kv_dim() as u64 * 2
+            + Ops::attention_scratch_floats(t as u32, c.n_head, c.head_dim, cfg.ctx_len)
+            + 3 * ffn_cols
+            + t * c.n_expert.max(1) as u64
+            + slots * c.dim as u64
+            + 2 * slots
+            + moe_group_words(slots as u32, c.n_expert.max(1))
+            + c.vocab as u64;
+        kv + rope + floats * 4 + (64 << 20)
+    }
+
     pub fn new(ctx: &'a DeviceContext, model: &'m Model<'a>, profiles: &KernelProfiles, cfg: SessionConfig) -> Result<Self> {
         let c = &model.cfg;
         ensure!(cfg.max_batch >= 1 && cfg.ctx_len >= cfg.max_batch, "bad session config");
@@ -345,26 +368,26 @@ impl<'a> Graph<'a, '_> {
         // the fly; GEMM reads `h` from an explicit rms_norm.
         let norm_in = |rec: &mut Recorder, ar: &mut DescriptorArena, w: &Weight| -> Result<(BufferRange, XIn)> {
             if gemm {
-                ops.rms_norm(rec, ar, x, w.buf.whole(), h, t, c.dim, c.eps)?;
+                ops.rms_norm(rec, ar, x, w.range(), h, t, c.dim, c.eps)?;
                 rec.barrier();
                 Ok((h, XIn::Plain))
             } else {
-                Ok((x, XIn::RmsNorm { weight: w.buf.whole(), eps: c.eps }))
+                Ok((x, XIn::RmsNorm { weight: w.range(), eps: c.eps }))
             }
         };
         // dst (+)= W · xin(src) over the t tokens (dense weights).
-        let lin = |rec: &mut Recorder, ar: &mut DescriptorArena, w: &Weight, src: BufferRange, xin: XIn, dst: BufferRange, acc: bool| {
+        let lin = |rec: &mut Recorder, ar: &mut DescriptorArena, w: W, src: BufferRange, xin: XIn, dst: BufferRange, acc: bool| {
             if gemm {
-                ops.gemm_q(rec, ar, w.q, w.buf.whole(), src, dst, None, t, w.n, w.k, 1, acc)
+                ops.gemm_q(rec, ar, w.q, w.range(), src, dst, None, t, w.n, w.k, 1, acc)
             } else {
-                ops.gemv_ex(rec, ar, w.q, w.buf.whole(), src, xin, dst, None, w.n, w.k, t, 1, acc)
+                ops.gemv_ex(rec, ar, w.q, w.range(), src, xin, dst, None, w.n, w.k, t, 1, acc)
             }
         };
         // Expert weights over `cols` slots: GEMV with per-column expert ids, or grouped GEMM
         // over the tiles of the slots listed per expert.
         let moe_lin = |rec: &mut Recorder,
                        ar: &mut DescriptorArena,
-                       w: &Weight,
+                       w: W,
                        src: BufferRange,
                        xin: XIn,
                        dst: BufferRange,
@@ -373,13 +396,13 @@ impl<'a> Graph<'a, '_> {
                        cols: u32,
                        x_div: u32| {
             if gemm {
-                ops.gemm_q(rec, ar, w.q, w.buf.whole(), src, dst, Some((grp, c.n_expert)), cols, w.n, w.k, x_div, false)
+                ops.gemm_q(rec, ar, w.q, w.range(), src, dst, Some((grp, c.n_expert)), cols, w.n, w.k, x_div, false)
             } else {
-                ops.gemv_ex(rec, ar, w.q, w.buf.whole(), src, xin, dst, Some(ids), w.n, w.k, cols, x_div, false)
+                ops.gemv_ex(rec, ar, w.q, w.range(), src, xin, dst, Some(ids), w.n, w.k, cols, x_div, false)
             }
         };
 
-        ops.get_rows(rec, ar, m.token_embd.q, m.token_embd.buf.whole(), tok, x, c.dim, t)?;
+        ops.get_rows(rec, ar, m.token_embd.q, m.token_embd.range(), tok, x, c.dim, t)?;
         rec.barrier();
 
         // FFN gate/up. Returns the down projection's input and transform: the fused gate|up
@@ -387,7 +410,7 @@ impl<'a> Graph<'a, '_> {
         // here (GEMM path, or separate gate/up weights).
         let ffn_in = |rec: &mut Recorder,
                       ar: &mut DescriptorArena,
-                      gu: &GateUp,
+                      gu: GU,
                       src: BufferRange,
                       xin: XIn,
                       cols: u32,
@@ -397,12 +420,12 @@ impl<'a> Graph<'a, '_> {
          -> Result<(BufferRange, XIn)> {
             let width = cols as u64 * ffn_w as u64 * f;
             let a = s.up.slice(0, width);
-            let proj = |rec: &mut Recorder, ar: &mut DescriptorArena, w: &Weight, dst: BufferRange| match moe {
+            let proj = |rec: &mut Recorder, ar: &mut DescriptorArena, w: W, dst: BufferRange| match moe {
                 Some((ids, grp)) => moe_lin(rec, ar, w, src, xin, dst, ids, grp, cols, x_div),
                 None => lin(rec, ar, w, src, xin, dst, false),
             };
             let out = match gu {
-                GateUp::Fused(w) => {
+                GU::Fused(w) => {
                     let y = s.gate.slice(0, 2 * width);
                     proj(rec, ar, w, y)?;
                     if gemm {
@@ -413,7 +436,7 @@ impl<'a> Graph<'a, '_> {
                         (y, XIn::SwiGlu)
                     }
                 }
-                GateUp::Separate { gate, up } => {
+                GU::Separate(gate, up) => {
                     let g = s.gate.slice(0, width);
                     proj(rec, ar, gate, g)?;
                     proj(rec, ar, up, a)?;
@@ -429,17 +452,17 @@ impl<'a> Graph<'a, '_> {
         for (li, l) in m.layers.iter().enumerate() {
             // --- attention ---
             let (src, xin) = norm_in(rec, ar, &l.attn_norm)?;
-            lin(rec, ar, &l.q, src, xin, qb, false)?;
-            lin(rec, ar, &l.k, src, xin, kb, false)?;
-            lin(rec, ar, &l.v, src, xin, vb, false)?;
+            lin(rec, ar, W::of(&l.q), src, xin, qb, false)?;
+            lin(rec, ar, W::of(&l.k), src, xin, kb, false)?;
+            lin(rec, ar, W::of(&l.v), src, xin, vb, false)?;
             rec.barrier();
             let (kc, vc) = (self.k_cache[li].whole(), self.v_cache[li].whole());
             if c.head_dim <= 128 {
-                let (qn, kn) = (l.q_norm.buf.whole(), l.k_norm.buf.whole());
+                let (qn, kn) = (l.q_norm.range(), l.k_norm.range());
                 ops.qk_norm_rope(rec, ar, qb, kb, vb, qn, kn, self.rope.whole(), pos, kc, vc, t, c.n_head, c.n_kv_head, c.head_dim, c.eps)?;
             } else {
-                ops.rms_norm(rec, ar, qb, l.q_norm.buf.whole(), qb, t * c.n_head, c.head_dim, c.eps)?;
-                ops.rms_norm(rec, ar, kb, l.k_norm.buf.whole(), kb, t * c.n_kv_head, c.head_dim, c.eps)?;
+                ops.rms_norm(rec, ar, qb, l.q_norm.range(), qb, t * c.n_head, c.head_dim, c.eps)?;
+                ops.rms_norm(rec, ar, kb, l.k_norm.range(), kb, t * c.n_kv_head, c.head_dim, c.eps)?;
                 rec.barrier();
                 ops.rope(rec, ar, qb, pos, self.rope.whole(), t, c.n_head, c.head_dim)?;
                 ops.rope(rec, ar, kb, pos, self.rope.whole(), t, c.n_kv_head, c.head_dim)?;
@@ -450,15 +473,15 @@ impl<'a> Graph<'a, '_> {
             ops.attention(rec, ar, qb, kc, vc, attn, s.scores.whole(), t, c.n_head, c.n_kv_head, c.head_dim, self.cfg.ctx_len, pos)?;
             rec.barrier();
             // Output projection with the residual add fused: x += Wo · attn.
-            lin(rec, ar, &l.o, attn, XIn::Plain, x, true)?;
+            lin(rec, ar, W::of(&l.o), attn, XIn::Plain, x, true)?;
             rec.barrier();
 
             // --- feed-forward ---
             let (src, xin) = norm_in(rec, ar, &l.ffn_norm)?;
             match &l.ffn {
                 Ffn::Dense { gate_up, down } => {
-                    let (dx, dxin) = ffn_in(rec, ar, gate_up, src, xin, t, c.ffn, None, 1)?;
-                    lin(rec, ar, down, dx, dxin, x, true)?;
+                    let (dx, dxin) = ffn_in(rec, ar, GU::of(gate_up), src, xin, t, c.ffn, None, 1)?;
+                    lin(rec, ar, W::of(down), dx, dxin, x, true)?;
                 }
                 Ffn::Moe { router, gate_up, down } => {
                     let k = c.n_expert_used;
@@ -467,10 +490,36 @@ impl<'a> Graph<'a, '_> {
                     let ids = s.expert_ids.slice(0, slots as u64 * 4);
                     let wts = s.expert_w.slice(0, slots as u64 * 4);
                     let grp = s.groups.slice(0, moe_group_words(slots, c.n_expert) * 4);
+                    // M11: a streamed expert layer is either read in place from pinned host
+                    // memory (few tokens touch few experts: only those cross PCIe) or copied
+                    // into a VRAM slot first (prefill / batches touch most experts). The copy
+                    // completes at the barrier after the router.
+                    let (gu, dn) = if l.streamed() && slots as u64 * 2 >= c.n_expert as u64 {
+                        let si = m.plan.streamed.iter().position(|&s| s as usize == li).expect("streamed layer in plan");
+                        let slot = &m.slots[si % m.slots.len()];
+                        let ws = l.expert_weights();
+                        let (offs, _) = slot_offsets(&ws.iter().map(|w| w.bytes).collect::<Vec<_>>(), m.slot_align);
+                        let hs: Vec<W> = ws
+                            .iter()
+                            .zip(&offs)
+                            .map(|(w, &o)| {
+                                let dst = slot.slice(o, w.bytes);
+                                rec.copy(w.range(), dst, w.bytes);
+                                W { q: w.q, r: dst, n: w.n, k: w.k }
+                            })
+                            .collect();
+                        let gu = match gate_up {
+                            GateUp::Fused(_) => GU::Fused(hs[0]),
+                            GateUp::Separate { .. } => GU::Separate(hs[0], hs[1]),
+                        };
+                        (gu, hs[hs.len() - 1])
+                    } else {
+                        (GU::of(gate_up), W::of(down))
+                    };
                     // Router: 128 rows is too few GEMM tiles to fill the GPU, and its weights
                     // (1 MB) stay in L2, so it is a batched GEMV on both paths.
                     let r = router;
-                    ops.gemv_ex(rec, ar, r.q, r.buf.whole(), src, xin, logits, None, r.n, r.k, t, 1, false)?;
+                    ops.gemv_ex(rec, ar, r.q, r.range(), src, xin, logits, None, r.n, r.k, t, 1, false)?;
                     rec.barrier();
                     ops.moe_route(rec, ar, logits, ids, wts, t, c.n_expert, k, true)?;
                     rec.barrier();
@@ -482,9 +531,9 @@ impl<'a> Graph<'a, '_> {
                         let len = slots as u64 * 4;
                         rec.copy(ids, cap.ids.slice(li as u64 * mb * k as u64 * 4, len), len);
                     }
-                    let (dx, dxin) = ffn_in(rec, ar, gate_up, src, xin, slots, c.expert_ffn, Some((ids, grp)), k)?;
+                    let (dx, dxin) = ffn_in(rec, ar, gu, src, xin, slots, c.expert_ffn, Some((ids, grp)), k)?;
                     let y = s.expert_out.slice(0, slots as u64 * c.dim as u64 * f);
-                    moe_lin(rec, ar, down, dx, dxin, y, ids, grp, slots, 1)?;
+                    moe_lin(rec, ar, dn, dx, dxin, y, ids, grp, slots, 1)?;
                     rec.barrier();
                     ops.moe_combine(rec, ar, x, y, wts, t, c.dim, k)?;
                 }
@@ -499,9 +548,9 @@ impl<'a> Graph<'a, '_> {
         // LM head (output_norm fused) for the last token only, then GPU argmax.
         let last = s.x.slice((t - 1) as u64 * c.dim as u64 * f, c.dim as u64 * f);
         let logits = s.logits.whole();
-        let on = XIn::RmsNorm { weight: m.output_norm.buf.whole(), eps: c.eps };
+        let on = XIn::RmsNorm { weight: m.output_norm.range(), eps: c.eps };
         let o = &m.output;
-        ops.gemv_ex(rec, ar, o.q, o.buf.whole(), last, on, logits, None, o.n, o.k, 1, 1, false)?;
+        ops.gemv_ex(rec, ar, o.q, o.range(), last, on, logits, None, o.n, o.k, 1, 1, false)?;
         rec.barrier();
         ops.argmax(rec, ar, logits, self.next.slice(0, 4), c.vocab)?;
         if want_logits {
@@ -521,4 +570,39 @@ pub fn argmax(logits: &[f32]) -> u32 {
         }
     }
     best as u32
+}
+
+/// A weight as a kernel binds it: type, buffer range and shape. Usually the weight's own
+/// buffer; for a streamed expert layer in copy mode, its region of a VRAM slot.
+#[derive(Clone, Copy)]
+struct W {
+    q: QType,
+    r: BufferRange,
+    n: u32,
+    k: u32,
+}
+
+impl W {
+    fn of(w: &Weight) -> Self {
+        Self { q: w.q, r: w.range(), n: w.n, k: w.k }
+    }
+    fn range(&self) -> BufferRange {
+        self.r
+    }
+}
+
+/// FFN gate/up as bound for one forward pass.
+#[derive(Clone, Copy)]
+enum GU {
+    Fused(W),
+    Separate(W, W),
+}
+
+impl GU {
+    fn of(g: &GateUp) -> Self {
+        match g {
+            GateUp::Fused(w) => GU::Fused(W::of(w)),
+            GateUp::Separate { gate, up } => GU::Separate(W::of(gate), W::of(up)),
+        }
+    }
 }

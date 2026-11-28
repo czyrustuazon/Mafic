@@ -54,6 +54,8 @@ pub struct MemoryTracker {
     peak: AtomicU64,
     allocations: AtomicU64,
     by_class: [AtomicU64; 5],
+    /// Pinned system memory (streamed weights), reported but not budgeted.
+    pinned: AtomicU64,
 }
 
 impl MemoryTracker {
@@ -64,6 +66,7 @@ impl MemoryTracker {
             peak: AtomicU64::new(0),
             allocations: AtomicU64::new(0),
             by_class: Default::default(),
+            pinned: AtomicU64::new(0),
         }
     }
 
@@ -117,6 +120,18 @@ impl MemoryTracker {
         self.allocations.fetch_add(1, Ordering::Relaxed);
         self.peak.fetch_max(prev + bytes, Ordering::Relaxed);
         Ok(())
+    }
+
+    pub fn pinned(&self) -> u64 {
+        self.pinned.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn add_pinned(&self, bytes: u64) {
+        self.pinned.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn sub_pinned(&self, bytes: u64) {
+        self.pinned.fetch_sub(bytes, Ordering::Relaxed);
     }
 
     pub fn release(&self, class: MemClass, bytes: u64) {

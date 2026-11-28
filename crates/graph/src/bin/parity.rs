@@ -116,6 +116,7 @@ fn main() -> Result<()> {
     let mut prompt = String::from("The capital of France is");
     let (mut chat, mut emit, mut cpu) = (false, false, false);
     let mut coopmat = true;
+    let mut vram_budget: Option<u64> = None;
     let mut llama_path = None;
     let mut n_gen = 64usize;
     let mut tf_prompts: Option<String> = None;
@@ -132,6 +133,7 @@ fn main() -> Result<()> {
             "--emit-ids" => emit = true,
             "--cpu" => cpu = true,
             "--no-coopmat" => coopmat = false,
+            "--vram-budget" => vram_budget = Some(vulkan_llm_runtime::parse_size(&val()?)?),
             "--llama" => llama_path = Some(val()?),
             "--gen" | "-n" => n_gen = val()?.parse()?,
             "--tf-prompts" => tf_prompts = Some(val()?),
@@ -189,11 +191,18 @@ fn main() -> Result<()> {
     let p = ids.len();
 
     let ctx = DeviceContext::bootstrap()?;
+    if let Some(b) = vram_budget {
+        ctx.memory.set_budget(b)?;
+    }
     let profiles = KernelProfiles::load_for(&ctx)?;
-    let model = Model::load(&ctx, &gguf)?;
+    let scfg = SessionConfig { ctx_len: 2048, max_batch: 512, coopmat };
+    let model = Model::load(&ctx, &gguf, Session::vram_estimate(&vulkan_llm_graph::ModelConfig::from_gguf(&gguf)?, &scfg))?;
     let c = model.cfg.clone();
-    let mut sess = Session::new(&ctx, &model, &profiles, SessionConfig { ctx_len: 2048, max_batch: 512, coopmat })?;
-    println!("model {:?}, prompt {p} tokens", c.arch);
+    let mut sess = Session::new(&ctx, &model, &profiles, scfg)?;
+    println!("model {:?}, prompt {p} tokens; {}", c.arch, ctx.memory_report());
+    if !model.plan.streamed.is_empty() {
+        println!("residency: {} expert layers streamed {:?}", model.plan.streamed.len(), model.plan.streamed);
+    }
 
     // --- our free-running greedy continuation ---
     let mut ours = Vec::new();

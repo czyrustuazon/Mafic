@@ -260,5 +260,6 @@ Copy to issues or `.task.md` as you go.
 - [x] M6 op set + M6a gemv_q tuning + M7 executor + M8 GGUF/tokenizer: Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on the 4090 (2026-11-28)
 - [x] M9 parity vs llama.cpp: Qwen3-8B + Qwen3-Coder-30B-A3B, 3 prompts each, all pass on the 4090 (2026-11-28; 680M 8B run pending)
 - [x] M10 VRAM budget allocator (2026-11-28: MemoryTracker, VK_EXT_memory_budget, custom allocator)
-- [ ] M11–M13 Residency wedge benchmark
+- [x] M11 block residency (2026-11-28: ResidencyPlan streams 9 expert layers from pinned host memory; 30B runs at a 16 GB cap)
+- [ ] M12–M13 overlap + wedge benchmark (M13 also needs multi-sequence batched decode)
 - [ ] M14–M16 Serve + reproduce + AMD

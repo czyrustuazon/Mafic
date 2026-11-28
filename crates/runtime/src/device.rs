@@ -279,8 +279,12 @@ impl DeviceContext {
             (Some(u), Some(b)) => format!("driver heap usage {} / budget {} / size {}", fmt_bytes(u), fmt_bytes(b), fmt_bytes(h.size)),
             _ => format!("heap size {} (no VK_EXT_memory_budget)", fmt_bytes(h.size)),
         };
+        let pinned = match self.memory.pinned() {
+            0 => String::new(),
+            p => format!("; pinned host {}", fmt_bytes(p)),
+        };
         format!(
-            "VRAM: ours {} of budget {} (peak {}, {} allocations: {}); {driver}",
+            "VRAM: ours {} of budget {} (peak {}, {} allocations: {}); {driver}{pinned}",
             fmt_bytes(self.memory.used()),
             fmt_bytes(self.memory.budget()),
             fmt_bytes(self.memory.peak()),

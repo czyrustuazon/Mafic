@@ -30,23 +30,38 @@ pub struct HostBuffer<'a> {
     /// Host-visible memory in a device-local heap (ReBAR window) counts against the VRAM
     /// budget as staging.
     reserved: Option<(MemClass, u64)>,
+    /// Bytes of pinned system memory (reported, not budgeted).
+    pinned: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostKind {
+    Upload,
+    Readback,
+    Pinned,
 }
 
 impl<'a> HostBuffer<'a> {
     pub fn new(ctx: &'a DeviceContext, size: u64) -> Result<Self> {
-        Self::with_kind(ctx, size, false)
+        Self::with_kind(ctx, size, HostKind::Upload)
     }
 
     /// A buffer the CPU reads after the GPU writes it (logits, debug captures): prefers
     /// HOST_CACHED system memory. The default host-visible type can be uncached /
     /// write-combined (or BAR VRAM), where CPU reads run at a few hundred MB/s.
     pub fn readback(ctx: &'a DeviceContext, size: u64) -> Result<Self> {
-        let mut b = Self::with_kind(ctx, size, true)?;
+        let mut b = Self::with_kind(ctx, size, HostKind::Readback)?;
         b.bytes_mut().fill(0);
         Ok(b)
     }
 
-    fn with_kind(ctx: &'a DeviceContext, size: u64, readback: bool) -> Result<Self> {
+    /// M11: pinned system memory the GPU reads over PCIe (streamed weights): always outside
+    /// the VRAM heaps (never the ReBAR window), so it does not count against the VRAM budget.
+    pub fn pinned(ctx: &'a DeviceContext, size: u64) -> Result<Self> {
+        Self::with_kind(ctx, size, HostKind::Pinned)
+    }
+
+    fn with_kind(ctx: &'a DeviceContext, size: u64, kind: HostKind) -> Result<Self> {
         ensure!(size > 0, "zero-sized buffer");
         let device = &ctx.device;
         let buffer = unsafe {
@@ -70,20 +85,27 @@ impl<'a> HostBuffer<'a> {
             mapped: std::ptr::null_mut(),
             size,
             reserved: None,
+            pinned: 0,
         };
 
         let req = unsafe { device.get_buffer_memory_requirements(buffer) };
         let base = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let type_index = if readback {
-            find_memory_type_avoiding(
+        let type_index = match kind {
+            HostKind::Readback => find_memory_type_avoiding(
                 ctx,
                 req.memory_type_bits,
                 base | vk::MemoryPropertyFlags::HOST_CACHED,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
             )
-            .or_else(|_| find_memory_type(ctx, req.memory_type_bits, base))?
-        } else {
-            find_memory_type(ctx, req.memory_type_bits, base)?
+            .or_else(|_| find_memory_type(ctx, req.memory_type_bits, base))?,
+            HostKind::Pinned => {
+                let t = find_memory_type_avoiding(ctx, req.memory_type_bits, base, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+                ensure!(!ctx.memory_type_is_device_local(t), "no host-visible system-memory type for pinned buffers");
+                ctx.memory.add_pinned(req.size);
+                this.pinned = req.size;
+                t
+            }
+            HostKind::Upload => find_memory_type(ctx, req.memory_type_bits, base)?,
         };
         if ctx.memory_type_is_device_local(type_index) {
             ctx.memory.reserve(MemClass::Staging, req.size, "host-visible VRAM (ReBAR) buffer")?;
@@ -136,6 +158,9 @@ impl<'a> HostBuffer<'a> {
 
 impl Drop for HostBuffer<'_> {
     fn drop(&mut self) {
+        if self.pinned > 0 {
+            self.ctx.memory.sub_pinned(self.pinned);
+        }
         let device = &self.ctx.device;
         unsafe {
             if !self.mapped.is_null() {

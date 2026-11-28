@@ -80,7 +80,8 @@ fn main() -> Result<()> {
     }
     let profiles = if tuned { KernelProfiles::load_for(&ctx)? } else { KernelProfiles::empty() };
     let t_load = Instant::now();
-    let model = Model::load(&ctx, &gguf)?;
+    let reserve = Session::vram_estimate(&vulkan_llm_graph::ModelConfig::from_gguf(&gguf)?, &cfg);
+    let model = Model::load(&ctx, &gguf, reserve)?;
     let load_s = t_load.elapsed().as_secs_f64();
     let c = &model.cfg;
     eprintln!(

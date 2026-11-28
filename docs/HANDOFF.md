@@ -1,9 +1,9 @@
 # Handoff — next session
 
 **Date scaffolded:** 2026-11-20  
-**Milestone status (2026-11-28):** **M0–M9 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** **M9 parity vs llama.cpp passes on both models.** Speed work done (decode 0.85× llama.cpp Vulkan). **M10 VRAM budget done.** Next: M11 block residency.
+**Milestone status (2026-11-28):** **M0–M9 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** **M9 parity vs llama.cpp passes on both models.** Speed work done (decode 0.85× llama.cpp Vulkan). **M10 VRAM budget and M11 residency done** (30B runs under a 16 GB cap). Next: M12 copy/compute overlap.
 
-## ▶ Resume here (2026-11-28, after M10)
+## ▶ Resume here (2026-11-28, after M11)
 
 **What runs now:**
 
@@ -45,7 +45,16 @@ cargo test --release --workspace                                 # all CPU-refer
 - **Accuracy.** Our accounting matches the driver within 0.02 GiB (8B: 6.17 vs 6.19 GiB; 30B: 18.38 vs 18.39 GiB).
 - **Allocator: custom, not `gpu-allocator`.** There are few large allocations (about 640 for the 30B), and M11 needs a fixed-size slot pool.
 
-**Next: M11 block residency** for the 30B under `--vram-budget 16G`. Keep attention, router, norms, embeddings, lm_head and as many expert layers as fit resident. The remaining expert tensors (`ffn_{gate_up,down}_exps`, ~345 MiB per layer) live in pinned host memory and stream through a fixed pool of VRAM slots. A cost model picks the resident set; the graph order is static, so it can prefetch rather than use LRU. M12 then overlaps the copies (dedicated transfer queue, timeline semaphores).
+**M11 block residency (done 2026-11-28).** Qwen3-Coder-30B-A3B runs under `--vram-budget 16G`.
+- **Plan.** `ResidencyPlan` (model.rs) keeps everything resident except the fewest MoE expert layers needed to fit the weights plus `Session::vram_estimate` (KV, scratch) plus 2 slots. It picks the largest layers first; the Q6_K-down layers are bigger. At ctx 4096: 9 of 48 layers stream, with 3.28 GiB in pinned host memory (`HostBuffer::pinned`), 13.99 GiB resident, and 2 × 373.5 MiB VRAM slots. VRAM total is 15.82 of 16.00 GiB.
+- **Per-call choice.** For a chunk of t tokens with t·k < E/2, the GEMV binds the pinned buffer directly, so only the routed experts cross PCIe. That covers batch-1 decode and works with the reusable decode command buffer. Otherwise the layer is copied into a slot (`rec.copy`, compute queue) and the GEMM reads VRAM.
+- **Correctness.** Parity 3/3 under the cap; the numbers are identical to uncapped. Exact vs the CPU reference with `--no-coopmat --cpu --vram-budget 16G`: 7968/7968 expert sets, logits within 1e-4.
+- **Speed at the cap.** Prefill (498 tok, warm) **1196 tok/s** (llama.cpp Vulkan at `-ncmoe 10` ~850–920, CUDA ~1670). The copies are 275 ms of a 416 ms chunk (~12 GB/s on the compute queue). Batch-1 decode is **34 tok/s**, since zero-copy shader reads of pinned memory reach only ~9.5 GB/s (llama.cpp Vulkan 50, CUDA 109).
+
+**Next: M12 copy/compute overlap.**
+1. Copies on the dedicated transfer queue (23.5 GB/s) with timeline semaphores. Layer N+1's experts fill slot (N+1)%2 while layer N computes. The command buffer splits at streamed layers, or uses queue-family ownership transfers.
+2. Batch-1 decode: gather only the routed experts into VRAM at copy-engine speed instead of slow zero-copy reads. That's either a GPU-side gather kernel with wide loads, or the copy engine driven by router ids (needs a sync point). Measure the zero-copy read rate of a pure streaming shader first, to see if 9.5 GB/s is the access pattern or the bus.
+3. M13 prerequisite: **multi-sequence batched decode** (B = 16–32 independent sequences: per-sequence positions and KV, attention over each sequence's own cache). The session is single-sequence today, and M13's headline measures batched decode.
 
 **Speed work (2026-11-28).** Decode: 30B 128 → **219 tok/s** (llama.cpp CUDA 252), 8B 90 → 142. Prefill (warm, 498 tokens): 30B 378 → 3329, 8B 256 → 2318. Details are in the RESULTS "Decode speed pass", "Prefill GEMM" and "Prefill attention + tensor cores" rows.
 1. ✓ Host overhead 2.3 → 0.15 ms/token: `Session::decode_greedy` records once and resubmits (positions are read from buffers), with GPU argmax and HOST_CACHED readback.
@@ -212,8 +221,8 @@ DONE         → M1 smoke, M1a validation, M2 dossier, M3 subgroup reduce + time
 DONE         → M2b wedge feasibility (4090), M13 scenario locked
 DONE         → M4 GEMM/GEMV (4090; 680M re-run pending)
 DONE         → M4a tune CLI, M4b loader, M5 roofline, M6 ops, M6a, M7 executor, M8 GGUF + tokenizer (4090)
-YOU ARE HERE → M10 done; M11 block residency
-Next gate    → M11 residency → M12 overlap → M13 wedge
+YOU ARE HERE → M11 done; M12 copy/compute overlap
+Next gate    → M12 overlap → (multi-sequence decode) → M13 wedge
 Critical     → M10–M12 residency → M13 VRAM wedge
 ```
 
