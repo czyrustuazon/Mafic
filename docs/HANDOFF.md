@@ -1,9 +1,9 @@
 # Handoff — next session
 
 **Date scaffolded:** 2026-11-20  
-**Milestone status (2026-11-28):** **M0–M8 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** Next on the critical path: **M9 parity vs llama.cpp**.
+**Milestone status (2026-11-28):** **M0–M9 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** **M9 parity vs llama.cpp passes on both models.** Now: decode/prefill speed work, then M10.
 
-## ▶ Resume here (2026-11-28, after M8)
+## ▶ Resume here (2026-11-28, after M9)
 
 **What runs now:**
 
@@ -31,12 +31,19 @@ cargo test --release --workspace                                 # all CPU-refer
 - **M7** `crates/graph`: `Model::load` (one device buffer per tensor, streamed reads, no mmap), `Session::forward` records the whole model into one command buffer per call; KV cache `[ctx][kv_heads][head_dim]` f32; runtime `exec.rs` (Pipeline, DescriptorArena with reset, Recorder, buffer ranges).
 - **M8** GGUF reader (`crates/gguf`), byte-level BPE tokenizer with the qwen2 pre-tokenizer (lookahead emulated) — **matches llama-tokenize on 8 test strings** (specials, code, CJK/emoji, whitespace). Greedy CLI with streaming, Qwen chat format (empty think block only when the GGUF template has `<think>`; Qwen3-Coder has none).
 
-**Parity spot-check (not M9 yet):** Qwen3-8B "The capital of France is" → both say " Paris." then diverge at a near-tie (ours: " the" 21.46 vs " Germany" 21.29 vs " Italy" 21.28; llama.cpp CUDA picks Germany). llama.cpp's CUDA matmuls quantize activations to Q8_1, so a 0.17-logit flip is expected; M9 must compare against an f32-activation reference or with a tolerance.
+**M9 parity (done 2026-11-28).** `parity/run.sh <model> <cuda_port> <cpu_port> [--cpu]` over 3 fixed prompts × 64 tokens. It needs two `llama-server` instances of the model: CUDA `-ngl 99` and CPU `-ngl 0`. For the 30B, which cannot share VRAM with us, run `PHASE=fetch` with the servers up, stop them, then run `PHASE=check`. The comparison is teacher-forced on llama.cpp CUDA's greedy tokens:
+- **GPU vs our f64 CPU reference** (`graph::reference`, `--cpu`): per-layer hidden states, MoE expert sets (9168/9168) and logits (max |Δ| 1e-4) are exact.
+- **vs llama.cpp**: within 0.31–1.12× of llama.cpp's own CUDA-vs-CPU spread; every top-1 flip is a near-tie.
+- Strict free-running 64-token identity isn't achievable against llama.cpp: its activations are quantized. See PLAN change 10.
+- Results are in RESULTS.
 
-**Next: M9.** Plan:
-1. Reference logits: llama.cpp **CPU** (`-ngl 0`) also quantizes activations (Q8_K); options are `llama-eval-callback`-style per-layer dumps, or a tiny f64 CPU forward in Rust for the first 1–2 layers (we have every reference op) to check layer outputs exactly.
-2. Compare top-k logits per step with tolerance over 3 prompts × 64 tokens; compare MoE expert ids for the first tokens.
-3. Then perf: dequant+GEMM prefill (dense) / grouped-by-expert GEMM (MoE), flash-style attention, fused GEMVs, fewer barriers.
+**Next: speed** (decode 128 vs llama.cpp 252 tok/s on the 30B):
+1. Host overhead: about 2.3 ms/token between GPU work (record, submit, wait, 600 KB logits readback, CPU argmax). Fix with GPU argmax and re-used command buffers.
+2. Q4_K GEMV efficiency (110–620 GB/s), fused q/k/v and gate/up, fewer barriers.
+3. Flash-style attention: decode drops 128 → 88 tok/s by ~550 tokens of context.
+4. Prefill: dequant + GEMM for dense, grouped-by-expert GEMM for the MoE (346 vs 9613 tok/s).
+
+Re-run `parity/run.sh ... PHASE=check` after each change. The llama.cpp outputs are committed under `parity/out/<model>/`, so `PHASE=check` needs no llama-server.
 
 Also owed: re-run M4–M8 on the 680M (the 30B won't fit there; use Qwen3-8B), Vulkan llama.cpp baseline (M2b), and the Blossom `llama-server` was stopped for these runs (restart it if you need it).
 
@@ -186,9 +193,9 @@ DONE         → M1 smoke, M1a validation, M2 dossier, M3 subgroup reduce + time
 DONE         → M2b wedge feasibility (4090), M13 scenario locked
 DONE         → M4 GEMM/GEMV (4090; 680M re-run pending)
 DONE         → M4a tune CLI, M4b loader, M5 roofline, M6 ops, M6a, M7 executor, M8 GGUF + tokenizer (4090)
-YOU ARE HERE → M9 parity vs llama.cpp
-Next gate    → M9 → M10 budget allocator
-Critical     → M9 → M10–M12 residency → M13 VRAM wedge
+YOU ARE HERE → M9 done; decode/prefill speed work
+Next gate    → M10 budget allocator
+Critical     → M10–M12 residency → M13 VRAM wedge
 ```
 
 Full checklist: [PLAN.md](PLAN.md#milestone-checklist)

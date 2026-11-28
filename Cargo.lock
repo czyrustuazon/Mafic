@@ -586,6 +586,7 @@ dependencies = [
  "bytemuck",
  "env_logger",
  "log",
+ "serde_json",
  "vulkan-llm-gguf",
  "vulkan-llm-kernels",
  "vulkan-llm-runtime",

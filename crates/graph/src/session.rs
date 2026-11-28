@@ -47,6 +47,13 @@ struct Scratch<'a> {
     expert_w: DeviceBuffer<'a>,
 }
 
+struct Capture<'a> {
+    hidden: HostBuffer<'a>,
+    ids: HostBuffer<'a>,
+    /// Tokens in the last captured chunk.
+    t: usize,
+}
+
 pub struct Session<'a, 'm> {
     ctx: &'a DeviceContext,
     model: &'m Model<'a>,
@@ -66,6 +73,8 @@ pub struct Session<'a, 'm> {
     pub pos: u32,
     /// GPU time of the last forward call, ns.
     pub last_gpu_ns: Option<f64>,
+    /// M9 debug capture (per-layer residual + expert ids of the last chunk).
+    capture: Option<Capture<'a>>,
 }
 
 fn f32_buf<'a>(ctx: &'a DeviceContext, floats: u64) -> Result<DeviceBuffer<'a>> {
@@ -122,8 +131,37 @@ impl<'a, 'm> Session<'a, 'm> {
             arena: DescriptorArena::new(ctx),
             pos: 0,
             last_gpu_ns: None,
+            capture: None,
             cfg,
         })
+    }
+
+    /// Copy each layer's residual output (and MoE expert ids) of the next forward chunks
+    /// to host memory, readable with [`Self::captured_hidden`] / [`Self::captured_ids`].
+    pub fn enable_capture(&mut self) -> Result<()> {
+        let c = &self.model.cfg;
+        let t = self.cfg.max_batch as u64;
+        let l = c.n_layer as u64;
+        self.capture = Some(Capture {
+            hidden: HostBuffer::zeroed(self.ctx, l * t * c.dim as u64 * 4)?,
+            ids: HostBuffer::zeroed(self.ctx, l * t * c.n_expert_used.max(1) as u64 * 4)?,
+            t: 0,
+        });
+        Ok(())
+    }
+
+    /// Layer `li` residual output of the last chunk, `[T][dim]`.
+    pub fn captured_hidden(&self, li: usize) -> &[f32] {
+        let cap = self.capture.as_ref().expect("capture not enabled");
+        let (t, d) = (self.cfg.max_batch as usize, self.model.cfg.dim as usize);
+        &cap.hidden.as_slice::<f32>()[li * t * d..][..cap.t * d]
+    }
+
+    /// Layer `li` selected experts of the last chunk, `[T][k]`.
+    pub fn captured_ids(&self, li: usize) -> &[u32] {
+        let cap = self.capture.as_ref().expect("capture not enabled");
+        let (t, k) = (self.cfg.max_batch as usize, self.model.cfg.n_expert_used.max(1) as usize);
+        &cap.ids.as_slice::<u32>()[li * t * k..][..cap.t * k]
     }
 
     pub fn reset(&mut self) {
@@ -164,6 +202,8 @@ impl<'a, 'm> Session<'a, 'm> {
         self.arena.reset()?;
         self.rec.begin()?;
         let (ops, rec, ar, s, m) = (&self.ops, &mut self.rec, &mut self.arena, &self.s, self.model);
+        let cap = self.capture.as_ref();
+        let mb = self.cfg.max_batch as u64;
         let f = 4u64;
         let act = |b: &DeviceBuffer, width: u32| b.slice(0, t as u64 * width as u64 * f);
         let x = act(&s.x, c.dim);
@@ -249,6 +289,10 @@ impl<'a, 'm> Session<'a, 'm> {
                     rec.barrier();
                     ops.moe_route(rec, ar, logits, ids, wts, t, c.n_expert, k, true)?;
                     rec.barrier();
+                    if let Some(cap) = cap {
+                        let len = slots as u64 * 4;
+                        rec.copy(ids, cap.ids.slice(li as u64 * mb * k as u64 * 4, len), len);
+                    }
                     let width = slots as u64 * c.expert_ffn as u64 * f;
                     let g = s.gate.slice(0, width);
                     let u = s.up.slice(0, width);
@@ -264,6 +308,10 @@ impl<'a, 'm> Session<'a, 'm> {
                 }
             }
             rec.barrier();
+            if let Some(cap) = cap {
+                let len = t as u64 * c.dim as u64 * f;
+                rec.copy(x, cap.hidden.slice(li as u64 * mb * c.dim as u64 * f, len), len);
+            }
         }
 
         // Final norm + LM head for the last token only.
@@ -273,6 +321,9 @@ impl<'a, 'm> Session<'a, 'm> {
         rec.barrier();
         ops.gemv(rec, ar, m.output.q, m.output.buf.whole(), hn, self.logits.whole(), None, m.output.n, m.output.k, 1, 1)?;
         let ns = rec.submit_wait()?;
+        if let Some(cap) = self.capture.as_mut() {
+            cap.t = t as usize;
+        }
         self.pos += t;
         Ok(ns)
     }

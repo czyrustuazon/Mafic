@@ -7,6 +7,10 @@ edition.workspace = true
 name = "vulkan-llm-run"
 path = "src/bin/run.rs"
 
+[[bin]]
+name = "vulkan-llm-parity"
+path = "src/bin/parity.rs"
+
 [dependencies]
 anyhow.workspace = true
 bytemuck.workspace = true
@@ -15,3 +19,4 @@ log.workspace = true
 vulkan-llm-gguf = { path = "../gguf" }
 vulkan-llm-kernels = { path = "../kernels" }
 vulkan-llm-runtime = { path = "../runtime" }
+serde_json.workspace = true

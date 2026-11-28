@@ -2,6 +2,7 @@
 //! that records one command buffer per forward call.
 
 pub mod model;
+pub mod reference;
 pub mod session;
 
 pub use model::{Arch, Model, ModelConfig};
