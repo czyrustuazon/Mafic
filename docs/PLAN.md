@@ -157,7 +157,7 @@ Refs: [workstreams/memory-tiling.md](workstreams/memory-tiling.md), [ggml-vulkan
 | M10 | Budget allocator | Enforce `vram_budget_bytes`; track `VK_EXT_memory_budget` heap usage; no silent OOM / no WDDM demotion during benches. `gpu-allocator` vs custom decided here |
 | M11 | Block residency | Layer/weight shards 64–256 MB; **cost model** chooses resident vs streamed per tensor (lookahead order is known in a static graph, so prefer it over LRU) |
 | M12 | Copy/compute overlap | Second logical queue on the **dedicated transfer family**; timeline semaphores; pinned staging ring; prefetch layer *N+1* during *N*; Nsight shows overlap |
-| M13 | **Wedge benchmark** | Scenario chosen in M2b. Primary model **Qwen3-30B-A3B Q4_K_M under a 16 GB cap** (~1–2 GB of experts must live off-GPU: expert streaming/caching vs llama.cpp `--n-cpu-moe`). Other candidates: prefill/batched-decode throughput, or multi-tenant 8 GB slices. Baseline: **llama.cpp Vulkan with best `-ngl`/`-ot` partial offload** on the same box; CUDA llama.cpp too if same config is possible. Report tokens/s **and** the PCIe/DRAM roofline for the scenario |
+| M13 | **Wedge benchmark** | **Scenario locked 2026-11-28 (M2b):** **Qwen3-30B-A3B Q4_K_M under a 16 GB cap**, measuring **prefill (pp512) and batched decode (B=16–32) throughput**. About 10 expert layers (~3.4 GiB) live off-GPU and are streamed or cached over the copy engine, against llama.cpp's best `--n-cpu-moe` (CUDA at the cap: pp512 ≈ 1670 t/s, decode B=16/32 = 353/171 t/s). Targets: **≥1.5× prefill and ≥1.3× the best batched-decode number**. Batch-1 decode is reported but isn't the headline (the CPU-expert path ties or wins there). Napkin model: [RESULTS § M2b](../profiling/RESULTS.md#m2b-napkin-model--qwen3-30b-a3b-q4_k_m-under-a-16-gb-cap-2026-11-28). Baseline: **llama.cpp Vulkan with best `-ngl`/`-ot` partial offload** on the same box; CUDA llama.cpp too if same config is possible. Report tokens/s **and** the PCIe/DRAM roofline for the scenario |
 
 Refs: [workstreams/memory-orchestration.md](workstreams/memory-orchestration.md)
 
@@ -251,7 +251,7 @@ Copy to issues or `.task.md` as you go.
 - [x] M1 smoke (4090)
 - [x] M0 toolchain (git init, Vulkan SDK) + M1a validation layers
 - [x] M2 dossier (680M 2026-11-27; 4090 re-run pending)
-- [ ] M2b wedge feasibility → M13 scenario locked
+- [x] M2b wedge feasibility → M13 scenario locked (2026-11-28; CUDA baseline. Vulkan llama.cpp re-run still owed)
 - [x] M3 subgroup-32 reduction + GPU timestamps + GLSL toolchain (680M 2026-11-27; 4090 re-run pending)
 - [ ] M4–M5 GEMM/GEMV + autotune v1
 - [ ] M6–M9 Kernel MVP + GGUF decode

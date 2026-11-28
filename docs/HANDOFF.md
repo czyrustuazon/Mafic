@@ -1,22 +1,27 @@
 # Handoff — next session
 
 **Date scaffolded:** 2026-11-20  
-**Milestone status (2026-11-27):** **M0/M1a, M2, M3 closed on the Radeon 680M iGPU and re-verified on the RTX 4090.** **M2b in progress on the 4090:** PCIe probe done; llama.cpp baseline + napkin model still to do. **M2b is the gate before M4.**
+**Milestone status (2026-11-28):** **M0/M1a, M2, M3 closed on both boxes. M2b closed on the 4090; the M13 scenario is locked.** Next on the critical path: **M4 GEMM/GEMV** (either box).
 
-## ▶ Resume here (paused 2026-11-27)
+## ▶ Resume here (2026-11-28)
 
-Paused mid-M2b so the 4090 was free for the Dr Light tests. **Once the Dr Light tests are done**, pick up at step 1 below. Nothing from the session was left running.
+M2b is done (Dr Light pause over). Everything is in [RESULTS](../profiling/RESULTS.md) and PLAN:
 
-1. **llama.cpp baseline on Qwen3-Coder-30B-A3B** (the step that was interrupted; no results recorded). Model: `C:\Users\Zepse\Documents\Blossom\Brains\models\coding\Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf` (17.3 GB, MoE). The only local llama.cpp is a **CUDA** build in `C:\Users\Zepse\Documents\Blossom\Brains\runtime\` (counts as the optional CUDA baseline). Planned command:
+- **llama.cpp CUDA baseline**, Qwen3-Coder-30B-A3B Q4_K_M on the 4090: full VRAM pp512 9613 / tg 252 t/s. **At a 16 GB cap (`-ncmoe 10`, peak 15.5 GB)**: pp ≈ 1670, decode B=1/8/16/32 = 109/289/353/**171** t/s (B=32 collapses on the CPU experts).
+- **M13 locked** ([PLAN M13](PLAN.md#phase-3--residency-wedge-months-610)): Qwen3-30B-A3B under 16 GB, prefill + batched-decode (B=16–32) throughput; expert streaming/caching over the copy engine. Targets ≥1.5× prefill and ≥1.3× the best batched decode. Batch-1 isn't the headline.
+- Plan change (tests use Qwen 30B) is applied: [PLAN § Test models](PLAN.md#test-models). M4 GEMV tests use the Qwen3 shapes listed there.
+
+**Next, in order:**
+
+1. **M4**: FP16/FP32 tiled GEMM + M=1 GEMV in `crates/kernels`, checked against the CPU at the Qwen3-30B-A3B shapes. On the 4090, add device-local buffers + staging first (`HostBuffer` reads over PCIe there, see the reduce numbers).
+2. **Owed (not blocking M4):** re-run the M2b llama.cpp sweep with a **Vulkan** llama.cpp build (like-for-like baseline; only the CUDA build exists locally, in `C:\Users\Zepse\Documents\Blossom\Brains\runtime\`). Same commands:
    ```bash
-   llama-bench.exe -m <model> -ngl 99 -ncmoe 0,14,48 -p 512 -n 128 -r 2 -o md
+   llama-bench.exe -m <model> -ngl 99 -ncmoe 0,4,7,10,14,48 -p 512 -n 128 -r 2 -o md
+   llama-batched-bench.exe -m <model> -ngl 99 -ncmoe 10 -c 16384 -npp 128 -ntg 128 -npl 1,8,16,32
    ```
-   `-ncmoe 0` = fully on GPU (fits in 24 GB), `14` ≈ 16 GB VRAM cap, `48` = all experts on CPU. Then `llama-batched-bench` for batch 8–32 decode. M2b still needs a **Vulkan** llama.cpp build for the like-for-like baseline (get one, e.g. the official release zip).
-2. ~~RESULTS rows for the 4090 `reduce` + PCIe numbers~~ ✓ (2026-11-28). Still add rows for the llama.cpp runs.
-3. ~~Plan change: tests use Qwen 30B~~ ✓ applied to PLAN (2026-11-27): see [PLAN § Test models](PLAN.md#test-models). Qwen3-30B-A3B is the M2b/M9/M13 model, dense Qwen3-8B is for bring-up and the 680M, and M6 gains QK-norm + MoE ops. M4 GEMV tests should use the Qwen3 shapes listed there.
-4. Napkin model (PCIe ~23.5 GB/s vs CPU-expert offload) → **lock the M13 scenario** in PLAN.
+3. Before benchmarking on the 4090, check `nvidia-smi`: Blossom's `llama-server.exe` holds ~18 GB of VRAM when running. It was stopped for the 2026-11-28 runs.
 
-### 4090 numbers from this session (not yet in RESULTS)
+### 4090 numbers from 2026-11-27 (also in RESULTS)
 
 - `vulkan-llm-dossier` → [profiles/device/nvidia-geforce-rtx-4090-2684.json](../profiles/device/nvidia-geforce-rtx-4090-2684.json): driver 610.60, API 1.4.341, subgroup 32..=32, ReBAR, 23.6 GiB VRAM, dedicated transfer families. All 13 checks pass.
 - `vulkan-llm-reduce` (validation on, 0 issues): sums match, sg=32 pinned. Only 7–24 GB/s because `HostBuffer` lives in system RAM, so the GPU reads over PCIe (wg 1024 ≈ 24 GB/s ≈ the PCIe link).
@@ -110,7 +115,8 @@ Do **not** start GGUF or paging until **M4b** (loader reads autotune DB) works.
 
 ```text
 DONE         → M1 smoke, M1a validation, M2 dossier, M3 subgroup reduce + timers (680M)
-YOU ARE HERE → M2b wedge feasibility on the 4090 (PCIe probe done; llama.cpp baseline next)
+DONE         → M2b wedge feasibility (4090), M13 scenario locked
+YOU ARE HERE → M4 GEMM/GEMV
 Next gate    → M4 GEMM/GEMV → M4a tune CLI
 Critical     → M4b profile loader → M6–M9 decode → M10–M12 residency → M13 VRAM wedge
 ```
@@ -171,6 +177,6 @@ Solo standalone runtime: **autotuned Vulkan LLM inference** with **PCIe residenc
 **At the 4090 desktop:**
 
 1. ~~Dossier, validated reduce + tests, PCIe probe~~ ✓ (2026-11-27).
-2. After the Dr Light tests: follow [Resume here](#-resume-here-paused-2026-11-27) (llama.cpp Qwen3-Coder-30B baseline → RESULTS → Qwen 30B plan change → lock M13).
+2. M2b ✓. Owed: Vulkan llama.cpp re-run (see [Resume here](#-resume-here-2026-11-28)). Then M4 work as above.
 
 Note: `git fetch` over SSH failed from this box on 2026-11-27 (access rights), so push from somewhere that has the key.
