@@ -1,0 +1,5 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// gemm_q for q6k weights; body in gemm_q.glsl.
+#define QTYPE 14
+#include "gemm_q.glsl"

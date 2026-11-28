@@ -30,6 +30,19 @@ pub struct HostBuffer<'a> {
 
 impl<'a> HostBuffer<'a> {
     pub fn new(ctx: &'a DeviceContext, size: u64) -> Result<Self> {
+        Self::with_kind(ctx, size, false)
+    }
+
+    /// A buffer the CPU reads after the GPU writes it (logits, debug captures): prefers
+    /// HOST_CACHED system memory. The default host-visible type can be uncached /
+    /// write-combined (or BAR VRAM), where CPU reads run at a few hundred MB/s.
+    pub fn readback(ctx: &'a DeviceContext, size: u64) -> Result<Self> {
+        let mut b = Self::with_kind(ctx, size, true)?;
+        b.bytes_mut().fill(0);
+        Ok(b)
+    }
+
+    fn with_kind(ctx: &'a DeviceContext, size: u64, readback: bool) -> Result<Self> {
         ensure!(size > 0, "zero-sized buffer");
         let device = &ctx.device;
         let buffer = unsafe {
@@ -55,11 +68,18 @@ impl<'a> HostBuffer<'a> {
         };
 
         let req = unsafe { device.get_buffer_memory_requirements(buffer) };
-        let type_index = find_memory_type(
-            ctx,
-            req.memory_type_bits,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )?;
+        let base = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let type_index = if readback {
+            find_memory_type_avoiding(
+                ctx,
+                req.memory_type_bits,
+                base | vk::MemoryPropertyFlags::HOST_CACHED,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .or_else(|_| find_memory_type(ctx, req.memory_type_bits, base))?
+        } else {
+            find_memory_type(ctx, req.memory_type_bits, base)?
+        };
         this.memory = unsafe {
             device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()

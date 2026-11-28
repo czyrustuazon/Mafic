@@ -112,3 +112,40 @@ void dq(uint block, uint lane, out float v[8]) {
 }
 
 #endif
+
+// ---- Single-value dequant (GEMM tile staging: each value is reused across a whole tile
+// of activation rows, so per-element decoding is cheap enough). dq1(block, i) = element i
+// (0..255) of `block`.
+#if QTYPE == 0
+
+float dq1(uint block, uint i) {
+    return uintBitsToFloat(wq[block * 256u + i]);
+}
+
+#elif QTYPE == 12
+
+float dq1(uint block, uint i) {
+    const uint base = block * 36u;
+    const vec2 dm = unpackHalf2x16(wq[base]);
+    const uint j = i >> 6, l = i & 63u; // 64-value chunk, offset in it
+    uint sc, mn;
+    q4k_scale_min(base, 2u * j + (l >> 5), sc, mn);
+    const uint qi = 32u * j + (l & 31u);
+    const uint byte = (wq[base + 4u + (qi >> 2)] >> ((qi & 3u) << 3)) & 0xFFu;
+    const uint q = (l < 32u) ? (byte & 0xFu) : (byte >> 4);
+    return dm.x * float(sc) * float(q) - dm.y * float(mn);
+}
+
+#elif QTYPE == 14
+
+float dq1(uint block, uint i) {
+    const uint b = block * 210u;
+    const float d = unpackHalf2x16(q_byte(b + 208u) | (q_byte(b + 209u) << 8)).x;
+    const uint n = i >> 7, r = i & 127u, g = r >> 5, l = r & 31u;
+    const uint qlb = q_byte(b + 64u * n + l + 32u * (g & 1u));
+    const uint lo = (g < 2u) ? (qlb & 0xFu) : (qlb >> 4);
+    const uint hi = (q_byte(b + 128u + 32u * n + l) >> (2u * g)) & 3u;
+    return d * float(q6k_scale(b, 8u * n + (l >> 4) + 2u * g)) * float(int(lo | (hi << 4)) - 32);
+}
+
+#endif

@@ -24,6 +24,7 @@ fn main() -> Result<()> {
     let mut show_ids = false;
     let mut show_top = 0usize;
     let mut tuned = true;
+    let mut profile = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
@@ -37,10 +38,11 @@ fn main() -> Result<()> {
             "--ids" => show_ids = true,
             "--top" => show_top = value()?.parse()?,
             "--no-tuned" => tuned = false,
+            "--profile" => profile = true,
             "-h" | "--help" => {
                 println!(
                     "usage: vulkan-llm-run --model <file.gguf> [--prompt <text>] [--chat] [-n N] \
-                     [--ctx LEN] [--batch N] [--ids] [--no-tuned]"
+                     [--ctx LEN] [--batch N] [--ids] [--top K] [--no-tuned] [--profile]"
                 );
                 return Ok(());
             }
@@ -86,12 +88,19 @@ fn main() -> Result<()> {
         model.weight_bytes as f64 / (1u64 << 30) as f64,
         load_s
     );
+    let session_max_batch = cfg.max_batch as usize;
     let mut session = Session::new(&ctx, &model, &profiles, cfg)?;
+    if profile && ids.len() > 1 {
+        let rows = session.profile_forward(&ids)?;
+        session.reset();
+        let n = ids.len().min(session_max_batch) as f64;
+        print_profile(&format!("GPU profile, prefill chunk of {n} tokens"), &[rows], 1.0);
+    }
 
     print!("{text}");
     std::io::stdout().flush()?;
     let t0 = Instant::now();
-    let mut logits = session.forward(&ids)?;
+    let logits = session.forward(&ids)?;
     if show_top > 0 {
         let mut order: Vec<usize> = (0..logits.len()).collect();
         order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
@@ -106,8 +115,9 @@ fn main() -> Result<()> {
     let mut pending: Vec<u8> = Vec::new();
     let t1 = Instant::now();
     let mut decode_gpu = 0.0;
+    let mut host = (0.0f64, 0.0f64, 0.0f64);
+    let mut next = argmax(&logits);
     for _ in 0..n_predict {
-        let next = argmax(&logits);
         if tok.is_eog(next) {
             break;
         }
@@ -129,8 +139,12 @@ fn main() -> Result<()> {
         if session.pos >= session.ctx_len() {
             break;
         }
-        logits = session.forward(&[next])?;
+        next = session.decode_greedy(next)?;
         decode_gpu += session.last_gpu_ns.unwrap_or(0.0) / 1e9;
+        let h = session.last_host_ms;
+        host.0 += h.0;
+        host.1 += h.1;
+        host.2 += h.2;
     }
     let decode_s = t1.elapsed().as_secs_f64();
     println!();
@@ -152,6 +166,23 @@ fn main() -> Result<()> {
         n / decode_s,
         n / decode_gpu.max(1e-9)
     );
+    eprintln!(
+        "decode per token (ms): record {:.3}, submit+wait {:.3} (GPU {:.3}), readback {:.3}",
+        host.0 / n,
+        host.1 / n,
+        decode_gpu * 1e3 / n,
+        host.2 / n
+    );
+    if profile && session.pos + 8 <= session.ctx_len() {
+        // 8 more decode steps with a timestamp after each dispatch, summed by pipeline+grid.
+        let mut runs = Vec::new();
+        for _ in 0..8 {
+            let (rows, nx) = session.profile_step(next)?;
+            next = nx;
+            runs.push(rows);
+        }
+        print_profile("GPU profile, per decode token", &runs, 8.0);
+    }
     drop(session);
     drop(model);
     drop(ctx);
@@ -160,4 +191,24 @@ fn main() -> Result<()> {
         bail!("{issues} validation warning(s)/error(s)");
     }
     Ok(())
+}
+
+/// Sum per-dispatch GPU times over `runs` by label (pipeline + grid) and print the top
+/// entries per `per` (e.g. per decode token).
+fn print_profile(title: &str, runs: &[Vec<(String, f64)>], per: f64) {
+    let mut agg: std::collections::HashMap<&str, (f64, usize)> = Default::default();
+    let mut total = 0.0;
+    for (label, ns) in runs.iter().flatten() {
+        let e = agg.entry(label.as_str()).or_default();
+        e.0 += ns;
+        e.1 += 1;
+        total += ns;
+    }
+    let mut rows: Vec<_> = agg.into_iter().collect();
+    rows.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
+    eprintln!("{title} ({:.3} ms total, serialized by timestamps):", total / 1e6 / per);
+    eprintln!("  {:>8} {:>6} {:>7}  dispatch", "ms", "%", "count");
+    for (label, (ns, n)) in rows.iter().take(30) {
+        eprintln!("  {:>8.3} {:>5.1}% {:>7}  {label}", ns / 1e6 / per, 100.0 * ns / total, *n as f64 / per);
+    }
 }

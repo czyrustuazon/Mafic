@@ -160,7 +160,7 @@ pub struct DescriptorArena<'a> {
 }
 
 const SETS_PER_POOL: u32 = 1024;
-const MAX_BINDINGS_PER_SET: u32 = 8;
+const MAX_BINDINGS_PER_SET: u32 = 12;
 
 impl<'a> DescriptorArena<'a> {
     pub fn new(ctx: &'a DeviceContext) -> Self {
@@ -261,7 +261,9 @@ impl Drop for DescriptorArena<'_> {
     }
 }
 
-/// One primary command buffer on the compute queue, re-recorded per submission.
+/// One primary command buffer on the compute queue: either re-recorded per submission
+/// ([`Self::begin`] … [`Self::submit_wait`]) or recorded once and resubmitted
+/// ([`Self::begin_reusable`] … [`Self::end`], then [`Self::resubmit_wait`] repeatedly).
 pub struct Recorder<'a> {
     ctx: &'a DeviceContext,
     pool: vk::CommandPool,
@@ -269,7 +271,19 @@ pub struct Recorder<'a> {
     fence: vk::Fence,
     queries: vk::QueryPool,
     recording: bool,
+    /// A finished command buffer is ready for (re)submission.
+    recorded: bool,
+    /// Recorded with ONE_TIME_SUBMIT: may be submitted once only.
+    one_time: bool,
+    /// Optional per-dispatch GPU timestamps ([`Self::enable_profiling`]).
+    profile: Option<Profiler>,
     pub dispatches: usize,
+}
+
+struct Profiler {
+    pool: vk::QueryPool,
+    cap: u32,
+    labels: Vec<String>,
 }
 
 impl<'a> Recorder<'a> {
@@ -282,6 +296,9 @@ impl<'a> Recorder<'a> {
             fence: vk::Fence::null(),
             queries: vk::QueryPool::null(),
             recording: false,
+            recorded: false,
+            one_time: false,
+            profile: None,
             dispatches: 0,
         };
         unsafe {
@@ -309,17 +326,70 @@ impl<'a> Recorder<'a> {
     }
 
     pub fn begin(&mut self) -> Result<()> {
+        self.begin_with(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)
+    }
+
+    /// Write a GPU timestamp after every dispatch (up to `cap - 1` per submission); read
+    /// them with [`Self::profile_results`]. Takes effect from the next `begin`.
+    pub fn enable_profiling(&mut self, cap: u32) -> Result<()> {
+        ensure!(self.ctx.timestamp_valid_bits > 0, "no timestamp support");
+        let pool = unsafe {
+            self.ctx.device.create_query_pool(
+                &vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(cap),
+                None,
+            )?
+        };
+        if let Some(old) = self.profile.replace(Profiler { pool, cap, labels: Vec::new() }) {
+            unsafe { self.ctx.device.destroy_query_pool(old.pool, None) };
+        }
+        Ok(())
+    }
+
+    /// (label, GPU ns) per dispatch of the last submission: time from the previous
+    /// timestamp to the one after this dispatch. Label = pipeline name + grid.
+    pub fn profile_results(&self) -> Result<Vec<(String, f64)>> {
+        let p = self.profile.as_ref().context("profiling not enabled")?;
+        let mut stamps = vec![0u64; p.labels.len() + 1];
+        unsafe {
+            self.ctx.device.get_query_pool_results(
+                p.pool,
+                0,
+                &mut stamps,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            )?
+        };
+        let (bits, period) = (self.ctx.timestamp_valid_bits, self.ctx.properties.limits.timestamp_period);
+        Ok(p.labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (l.clone(), crate::compute::ticks_to_ns([stamps[i], stamps[i + 1]], bits, period)))
+            .collect())
+    }
+
+    /// Start a command buffer that may be submitted many times (finish with [`Self::end`]).
+    pub fn begin_reusable(&mut self) -> Result<()> {
+        self.begin_with(vk::CommandBufferUsageFlags::empty())
+    }
+
+    fn begin_with(&mut self, flags: vk::CommandBufferUsageFlags) -> Result<()> {
         ensure!(!self.recording, "already recording");
+        self.recorded = false;
+        self.one_time = flags.contains(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         let device = &self.ctx.device;
         unsafe {
             device.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
             device.begin_command_buffer(
                 self.cmd,
-                &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                &vk::CommandBufferBeginInfo::default().flags(flags),
             )?;
             if self.queries != vk::QueryPool::null() {
                 device.cmd_reset_query_pool(self.cmd, self.queries, 0, 2);
                 device.cmd_write_timestamp2(self.cmd, vk::PipelineStageFlags2::ALL_COMMANDS, self.queries, 0);
+            }
+            if let Some(p) = self.profile.as_mut() {
+                device.cmd_reset_query_pool(self.cmd, p.pool, 0, p.cap);
+                device.cmd_write_timestamp2(self.cmd, vk::PipelineStageFlags2::ALL_COMMANDS, p.pool, 0);
+                p.labels.clear();
             }
         }
         self.recording = true;
@@ -356,6 +426,13 @@ impl<'a> Recorder<'a> {
                 device.cmd_push_constants(self.cmd, pipeline.layout, vk::ShaderStageFlags::COMPUTE, 0, push);
             }
             device.cmd_dispatch(self.cmd, groups[0], groups[1], groups[2]);
+            if let Some(p) = self.profile.as_mut() {
+                let i = p.labels.len() as u32 + 1;
+                if i < p.cap {
+                    device.cmd_write_timestamp2(self.cmd, vk::PipelineStageFlags2::ALL_COMMANDS, p.pool, i);
+                    p.labels.push(format!("{} {:?}", pipeline.name, groups));
+                }
+            }
         }
         self.dispatches += 1;
         Ok(())
@@ -399,6 +476,12 @@ impl<'a> Recorder<'a> {
 
     /// End, submit, wait. Returns GPU ns between begin and end (if timestamps exist).
     pub fn submit_wait(&mut self) -> Result<Option<f64>> {
+        self.end()?;
+        self.resubmit_wait()
+    }
+
+    /// Finish recording (end timestamp + device→host barrier) without submitting.
+    pub fn end(&mut self) -> Result<()> {
         ensure!(self.recording, "not recording");
         let device = &self.ctx.device;
         unsafe {
@@ -412,7 +495,20 @@ impl<'a> Recorder<'a> {
                 .dst_access_mask(vk::AccessFlags2::HOST_READ | vk::AccessFlags2::MEMORY_READ)];
             device.cmd_pipeline_barrier2(self.cmd, &vk::DependencyInfo::default().memory_barriers(&to_host));
             device.end_command_buffer(self.cmd)?;
-            self.recording = false;
+        }
+        self.recording = false;
+        self.recorded = true;
+        Ok(())
+    }
+
+    /// Submit the finished command buffer and wait. Returns GPU ns (if timestamps exist).
+    pub fn resubmit_wait(&mut self) -> Result<Option<f64>> {
+        ensure!(self.recorded, "nothing recorded");
+        if self.one_time {
+            self.recorded = false;
+        }
+        let device = &self.ctx.device;
+        unsafe {
             let cmds = [vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd)];
             device.queue_submit2(
                 self.ctx.compute_queue,
@@ -446,6 +542,9 @@ impl Drop for Recorder<'_> {
         unsafe {
             if self.queries != vk::QueryPool::null() {
                 device.destroy_query_pool(self.queries, None);
+            }
+            if let Some(p) = &self.profile {
+                device.destroy_query_pool(p.pool, None);
             }
             device.destroy_fence(self.fence, None);
             device.destroy_command_pool(self.pool, None);

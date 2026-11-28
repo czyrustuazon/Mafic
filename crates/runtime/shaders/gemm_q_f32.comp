@@ -1,0 +1,5 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// gemm_q for f32 weights; body in gemm_q.glsl.
+#define QTYPE 0
+#include "gemm_q.glsl"

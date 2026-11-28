@@ -1,0 +1,33 @@
+#version 460
+// Split-KV decode attention, part 2: merge the per-split partials of attn_split.comp.
+// One workgroup per (t, head), one thread per output dim (head_dim = 128).
+//   out[t,h,d] = Σ_s exp(m_s − M)·a_s[d] / Σ_s exp(m_s − M)·l_s,   M = max_s m_s
+
+layout(local_size_x = 128) in;
+
+const uint D = 128;
+
+layout(set = 0, binding = 0) readonly buffer P { float part[]; };
+layout(set = 0, binding = 1) writeonly buffer O { float o[]; };
+
+layout(push_constant) uniform Push {
+    uint splits;
+};
+
+void main() {
+    const uint row = gl_WorkGroupID.x; // t * H + h
+    const uint d = gl_LocalInvocationID.x;
+    const uint base = row * splits * (D + 2u);
+    float mm = -1e30;
+    for (uint s = 0; s < splits; ++s) {
+        mm = max(mm, part[base + s * (D + 2u) + D]);
+    }
+    float num = 0.0, den = 0.0;
+    for (uint s = 0; s < splits; ++s) {
+        const uint b = base + s * (D + 2u);
+        const float w = exp(part[b + D] - mm);
+        num += part[b + d] * w;
+        den += part[b + D + 1u] * w;
+    }
+    o[row * D + d] = num / den;
+}

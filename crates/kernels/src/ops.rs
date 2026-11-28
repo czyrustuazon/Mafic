@@ -12,7 +12,7 @@ use vulkan_llm_runtime::{
 
 use std::collections::HashMap;
 
-use crate::matmul::GemvConfig;
+use crate::matmul::{GemmConfig, GemvConfig};
 use crate::profile::KernelProfiles;
 use crate::quant::{QType, QK};
 
@@ -47,9 +47,33 @@ const EW_WG: u32 = 256;
 const EW_MAX_GROUPS: u32 = 4096;
 /// Attention / norm / router workgroup.
 const ROW_WG: u32 = 128;
+/// Argmax: one workgroup over the whole vocabulary.
+const ARGMAX_WG: u32 = 1024;
+/// Split-KV attention: KV slices per (token, kv head). Fixed so the grid does not depend on
+/// the step (reusable decode command buffer); empty slices cost one tiny workgroup.
+const ATTN_SPLITS: u32 = 32;
+/// Prefill GEMM tiles (scalar FP32; 256 threads). Grouped MoE tiles are shorter in M:
+/// at 512 tokens × top-8 over 128 experts an expert sees ~32 rows.
+const GEMM_Q_DENSE: GemmConfig = GemmConfig { bm: 64, bn: 64, bk: 32, tm: 4, tn: 4 };
+const GEMM_Q_GROUPED: GemmConfig = GemmConfig { bm: 32, bn: 64, bk: 32, tm: 2, tn: 4 };
 
 fn ew_groups(n: u32) -> u32 {
     n.div_ceil(EW_WG).clamp(1, EW_MAX_GROUPS)
+}
+
+/// `gemv_q_*` interface: bindings W, X, Y, Ids, G; push n, k, x_div, use_ids, accumulate,
+/// xmode, eps (shaders/gemv_q.glsl, gemv_q_q4k.comp).
+pub const GEMV_BUFFERS: u32 = 5;
+pub const GEMV_PUSH_BYTES: u32 = 28;
+
+/// GEMV input transform (fused into the GEMV's x loads; shaders/gemv_xin.glsl).
+#[derive(Clone, Copy)]
+pub enum XIn {
+    Plain,
+    /// RMS norm with `weight` (k floats): computes `W · rmsnorm(x)`.
+    RmsNorm { weight: BufferRange, eps: f32 },
+    /// `x` rows are fused `[gate | up]` (2k floats): computes `W · (silu(gate) · up)`.
+    SwiGlu,
 }
 
 /// Per-type GEMV configs (M6a: from the autotune profile; defaults otherwise).
@@ -89,10 +113,19 @@ pub struct Ops<'a> {
     rms_norm: Pipeline<'a>,
     rope: Pipeline<'a>,
     attention: Pipeline<'a>,
+    attn_split: Pipeline<'a>,
+    attn_merge: Pipeline<'a>,
     moe_route: Pipeline<'a>,
     swiglu: Pipeline<'a>,
     add: Pipeline<'a>,
     moe_combine: Pipeline<'a>,
+    kv_store: Pipeline<'a>,
+    argmax: Pipeline<'a>,
+    qk_norm_rope: Pipeline<'a>,
+    swiglu_fused: Pipeline<'a>,
+    /// Prefill GEMM per weight type: [dense tile, grouped (MoE) tile].
+    gemm_q: [[Pipeline<'a>; 2]; 3],
+    moe_group: Pipeline<'a>,
 }
 
 fn qi(q: QType) -> usize {
@@ -120,7 +153,7 @@ impl<'a> Ops<'a> {
         let g = |q: QType, c: GemvConfig| -> Result<(QType, GemvConfig, Pipeline<'a>)> {
             ensure!(c.wg_size % SUBGROUP_SIZE == 0 && c.rows > 0, "bad GEMV config {c:?}");
             let name = format!("gemv_q_{}", q.label());
-            Ok((q, c, pipeline(ctx, &name, 4, 16, &[(0, c.wg_size), (1, c.rows)], true, c.wg_size)?))
+            Ok((q, c, pipeline(ctx, &name, GEMV_BUFFERS, GEMV_PUSH_BYTES, &[(0, c.wg_size), (1, c.rows)], true, c.wg_size)?))
         };
         let mut gemv = vec![
             g(QType::F32, gemv_cfg.f32)?,
@@ -141,6 +174,13 @@ impl<'a> Ops<'a> {
             gemv_by_shape.insert((q, n, k), idx);
         }
         let gr = |name: &str| pipeline(ctx, name, 3, 4, &[], true, SUBGROUP_SIZE);
+        let gq = |name: &str| -> Result<[Pipeline<'a>; 2]> {
+            let p = |t: &GemmConfig| {
+                let spec = [(0, t.wg_size()), (1, t.bm), (2, t.bn), (3, t.bk), (4, t.tm), (5, t.tn)];
+                pipeline(ctx, name, 4, 24, &spec, false, t.wg_size())
+            };
+            Ok([p(&GEMM_Q_DENSE)?, p(&GEMM_Q_GROUPED)?])
+        };
         let dq = |name: &str| pipeline(ctx, name, 2, 4, &[(0, EW_WG)], false, EW_WG);
         let ew = |name: &str, buffers: u32, push_bytes: u32| {
             pipeline(ctx, name, buffers, push_bytes, &[(0, EW_WG)], false, EW_WG)
@@ -157,11 +197,19 @@ impl<'a> Ops<'a> {
             dequant: [dq("dequant_f16_q4k")?, dq("dequant_f16_q6k")?],
             rms_norm: row("rms_norm", 3, 8)?,
             rope: pipeline(ctx, "rope", 3, 8, &[], false, 64)?,
-            attention: row("attention", 5, 24)?,
+            attention: row("attention", 6, 20)?,
+            attn_split: pipeline(ctx, "attn_split", 5, 16, &[], true, 128)?,
+            attn_merge: pipeline(ctx, "attn_merge", 2, 4, &[], false, 128)?,
             moe_route: row("moe_route", 3, 12)?,
             swiglu: ew("swiglu", 3, 4)?,
             add: ew("add", 2, 4)?,
             moe_combine: ew("moe_combine", 3, 8)?,
+            kv_store: ew("kv_store", 5, 4)?,
+            argmax: pipeline(ctx, "argmax", 2, 4, &[(0, ARGMAX_WG)], true, ARGMAX_WG)?,
+            qk_norm_rope: pipeline(ctx, "qk_norm_rope", 9, 16, &[], true, 64)?,
+            swiglu_fused: ew("swiglu_fused", 2, 8)?,
+            gemm_q: [gq("gemm_q_f32")?, gq("gemm_q_q4k")?, gq("gemm_q_q6k")?],
+            moe_group: pipeline(ctx, "moe_group", 2, 16, &[], false, 1024)?,
         })
     }
 
@@ -186,13 +234,42 @@ impl<'a> Ops<'a> {
         columns: u32,
         x_div: u32,
     ) -> Result<()> {
+        self.gemv_ex(rec, arena, q, w, x, XIn::Plain, y, ids, n, k, columns, x_div, false)
+    }
+
+    /// General GEMV: `y[c] (+)= W[e(c)] · xin(x[c / x_div])` with an input transform
+    /// ([`XIn`]: RMS norm or SwiGLU fused into the GEMV) and optional accumulation
+    /// (`y +=`, a fused residual add).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_ex(
+        &self,
+        rec: &mut Recorder,
+        arena: &mut DescriptorArena,
+        q: QType,
+        w: BufferRange,
+        x: BufferRange,
+        xin: XIn,
+        y: BufferRange,
+        ids: Option<BufferRange>,
+        n: u32,
+        k: u32,
+        columns: u32,
+        x_div: u32,
+        accumulate: bool,
+    ) -> Result<()> {
         ensure!(k as usize % QK == 0, "gemv: K={k} must be a multiple of {QK}");
         ensure!(x_div >= 1 && columns >= 1, "gemv: bad columns/x_div");
         let idx = self.gemv_by_shape.get(&(q, n, k)).copied().unwrap_or(qi(q));
         let (_, cfg, p) = &self.gemv[idx];
-        let set = arena.bind(p, &[w, x, y, ids.unwrap_or(w)])?;
+        let (mode, g, eps) = match xin {
+            XIn::Plain => (0u32, w, 0f32),
+            XIn::RmsNorm { weight, eps } => (1, weight, eps),
+            XIn::SwiGlu => (2, w, 0.0),
+        };
+        let set = arena.bind(p, &[w, x, y, ids.unwrap_or(w), g])?;
         let groups_x = n.div_ceil(cfg.rows_per_workgroup());
-        rec.dispatch(p, set, [groups_x, columns, 1], &push(&[n, k, x_div, ids.is_some() as u32]))
+        let pc = [n, k, x_div, ids.is_some() as u32, accumulate as u32, mode, eps.to_bits()];
+        rec.dispatch(p, set, [groups_x, columns, 1], &push(&pc))
     }
 
     /// `out[t, :] = dequant(W[ids[t], :])` (row width k).
@@ -269,8 +346,17 @@ impl<'a> Ops<'a> {
         rec.dispatch(&self.rope, set, [tokens * heads, 1, 1], &push(&[heads, head_dim]))
     }
 
-    /// Causal GQA attention for `tokens` queries at positions `pos0 ..` over the KV cache
-    /// (layout `[ctx][kv_heads][head_dim]`). `scores` needs `tokens*heads*ctx` floats.
+    /// Floats of `scores` scratch that [`Self::attention`] needs.
+    pub fn attention_scratch_floats(tokens: u32, heads: u32, head_dim: u32, ctx_len: u32) -> u64 {
+        let naive = tokens as u64 * heads as u64 * ctx_len as u64;
+        let split = tokens as u64 * heads as u64 * ATTN_SPLITS as u64 * (head_dim as u64 + 2);
+        naive.max(split)
+    }
+
+    /// Causal GQA attention for `tokens` queries at `positions` (u32 each; token t attends to
+    /// cache rows `0..=positions[t]`) over the KV cache (layout `[ctx][kv_heads][head_dim]`).
+    /// `scores` needs [`Self::attention_scratch_floats`] floats. head_dim 128 with ≤ 8 query
+    /// heads per KV head uses split-KV (flash-decoding) + merge; otherwise the naive kernel.
     #[allow(clippy::too_many_arguments)]
     pub fn attention(
         &self,
@@ -286,18 +372,32 @@ impl<'a> Ops<'a> {
         kv_heads: u32,
         head_dim: u32,
         ctx_len: u32,
-        pos0: u32,
+        positions: BufferRange,
     ) -> Result<()> {
         ensure!(head_dim <= 256, "attention: head_dim {head_dim} > 256");
         ensure!(heads % kv_heads == 0, "attention: heads {heads} not a multiple of kv_heads {kv_heads}");
-        ensure!(pos0 + tokens <= ctx_len, "attention: positions past the context ({ctx_len})");
+        ensure!(tokens <= ctx_len, "attention: more tokens than the context ({ctx_len})");
+        let need = Self::attention_scratch_floats(tokens, heads, head_dim, ctx_len) * 4;
+        ensure!(scores.range >= need, "attention: scores scratch {} B < {need} B", scores.range);
         let scale = 1.0 / (head_dim as f32).sqrt();
-        let set = arena.bind(&self.attention, &[q, k_cache, v_cache, out, scores])?;
+        if head_dim == 128 && heads / kv_heads <= 8 {
+            let set = arena.bind(&self.attn_split, &[q, k_cache, v_cache, scores, positions])?;
+            rec.dispatch(
+                &self.attn_split,
+                set,
+                [kv_heads, ATTN_SPLITS, tokens],
+                &push(&[heads, kv_heads, ATTN_SPLITS, scale.to_bits()]),
+            )?;
+            rec.barrier();
+            let set = arena.bind(&self.attn_merge, &[scores, out])?;
+            return rec.dispatch(&self.attn_merge, set, [tokens * heads, 1, 1], &push(&[ATTN_SPLITS]));
+        }
+        let set = arena.bind(&self.attention, &[q, k_cache, v_cache, out, scores, positions])?;
         rec.dispatch(
             &self.attention,
             set,
             [tokens * heads, 1, 1],
-            &push(&[heads, kv_heads, head_dim, ctx_len, pos0, scale.to_bits()]),
+            &push(&[heads, kv_heads, head_dim, ctx_len, scale.to_bits()]),
         )
     }
 
@@ -357,6 +457,111 @@ impl<'a> Ops<'a> {
         rec.dispatch(&self.moe_combine, set, [dim.div_ceil(EW_WG).max(1), tokens, 1], &push(&[dim, k]))
     }
 
+    /// Store `tokens` rows of K and V (`width` floats each) into the caches at row
+    /// `positions[t]` (caller guarantees positions < cache rows).
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_store(
+        &self,
+        rec: &mut Recorder,
+        arena: &mut DescriptorArena,
+        k: BufferRange,
+        v: BufferRange,
+        k_cache: BufferRange,
+        v_cache: BufferRange,
+        positions: BufferRange,
+        tokens: u32,
+        width: u32,
+    ) -> Result<()> {
+        let set = arena.bind(&self.kv_store, &[k, v, k_cache, v_cache, positions])?;
+        rec.dispatch(&self.kv_store, set, [width.div_ceil(EW_WG).max(1), tokens, 1], &push(&[width]))
+    }
+
+    /// `out[0]` = index of the largest of `x[0..n)` (ties → lowest index).
+    pub fn argmax(&self, rec: &mut Recorder, arena: &mut DescriptorArena, x: BufferRange, out: BufferRange, n: u32) -> Result<()> {
+        let set = arena.bind(&self.argmax, &[x, out])?;
+        rec.dispatch(&self.argmax, set, [1, 1, 1], &push(&[n]))
+    }
+
+    /// Fused attention prologue: per-head RMS norm (weights `qn` / `kn`) + NeoX RoPE on q
+    /// (in place) and k, with k and v stored into the caches at row `positions[t]`.
+    /// Equivalent to rms_norm ×2 + rope ×2 + kv_store. Needs head_dim ≤ 128.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_rope(
+        &self,
+        rec: &mut Recorder,
+        arena: &mut DescriptorArena,
+        q: BufferRange,
+        k: BufferRange,
+        v: BufferRange,
+        qn: BufferRange,
+        kn: BufferRange,
+        rope: BufferRange,
+        positions: BufferRange,
+        k_cache: BufferRange,
+        v_cache: BufferRange,
+        tokens: u32,
+        heads: u32,
+        kv_heads: u32,
+        head_dim: u32,
+        eps: f32,
+    ) -> Result<()> {
+        ensure!(head_dim <= 128 && head_dim % 2 == 0, "qk_norm_rope: head_dim {head_dim} unsupported");
+        let set = arena.bind(&self.qk_norm_rope, &[q, k, v, qn, kn, rope, positions, k_cache, v_cache])?;
+        rec.dispatch(
+            &self.qk_norm_rope,
+            set,
+            [tokens * (heads + kv_heads), 1, 1],
+            &push(&[heads, kv_heads, head_dim, eps.to_bits()]),
+        )
+    }
+
+    /// SwiGLU over a fused gate|up output `y = [cols][2n]` → `out = [cols][n]`.
+    pub fn swiglu_fused(&self, rec: &mut Recorder, arena: &mut DescriptorArena, y: BufferRange, out: BufferRange, n: u32, cols: u32) -> Result<()> {
+        let set = arena.bind(&self.swiglu_fused, &[y, out])?;
+        rec.dispatch(&self.swiglu_fused, set, [ew_groups(n * cols), 1, 1], &push(&[n, cols]))
+    }
+
+    /// Prefill GEMM over quantized weights: `c[r] (+)= W · a[r / x_div]` for rows `r < m`.
+    /// With `groups = Some((grp, E))` (from [`Self::moe_group`]) it runs per expert over the
+    /// slots listed for that expert instead (`m` = total slots; the grid covers the tile list).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_q(
+        &self,
+        rec: &mut Recorder,
+        arena: &mut DescriptorArena,
+        q: QType,
+        w: BufferRange,
+        a: BufferRange,
+        c: BufferRange,
+        groups: Option<(BufferRange, u32)>,
+        m: u32,
+        n: u32,
+        k: u32,
+        x_div: u32,
+        accumulate: bool,
+    ) -> Result<()> {
+        ensure!(k as usize % QK == 0, "gemm_q: K={k} must be a multiple of {QK}");
+        let (p, cfg) = match groups {
+            None => (&self.gemm_q[qi(q)][0], GEMM_Q_DENSE),
+            Some(_) => (&self.gemm_q[qi(q)][1], GEMM_Q_GROUPED),
+        };
+        let (g, experts) = groups.unwrap_or((w, 0));
+        let set = arena.bind(p, &[w, a, c, g])?;
+        let grid = match groups {
+            None => [n.div_ceil(cfg.bn), m.div_ceil(cfg.bm), 1],
+            Some(_) => [n.div_ceil(cfg.bn), moe_tile_cap(m, experts), 1],
+        };
+        rec.dispatch(p, set, grid, &push(&[m, n, k, x_div, experts, accumulate as u32]))
+    }
+
+    /// Group `slots` MoE slots by expert: `grp` (sized by [`moe_group_words`]) = counts[E] |
+    /// offsets[E] | slot ids[slots] | grouped-GEMM tile list.
+    pub fn moe_group(&self, rec: &mut Recorder, arena: &mut DescriptorArena, ids: BufferRange, grp: BufferRange, slots: u32, n_expert: u32) -> Result<()> {
+        ensure!(n_expert <= 256, "moe_group: at most 256 experts");
+        let set = arena.bind(&self.moe_group, &[ids, grp])?;
+        rec.dispatch(&self.moe_group, set, [1, 1, 1], &push(&[slots, n_expert, GEMM_Q_GROUPED.bm, moe_tile_cap(slots, n_expert)]))
+    }
+
     pub fn ctx(&self) -> &'a DeviceContext {
         self.ctx
     }
@@ -374,4 +579,15 @@ pub fn rope_table(ctx_len: u32, head_dim: u32, base: f64) -> Vec<[f32; 2]> {
         }
     }
     t
+}
+
+/// Tile-list capacity for grouped GEMM over `slots` slots: every expert's last tile may be
+/// partial, so at most ceil(slots / BM) + E tiles.
+fn moe_tile_cap(slots: u32, n_expert: u32) -> u32 {
+    slots.div_ceil(GEMM_Q_GROUPED.bm) + n_expert
+}
+
+/// u32 words of the [`Ops::moe_group`] output buffer.
+pub fn moe_group_words(slots: u32, n_expert: u32) -> u64 {
+    2 * n_expert as u64 + slots as u64 + moe_tile_cap(slots, n_expert) as u64
 }

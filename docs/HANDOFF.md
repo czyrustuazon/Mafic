@@ -37,11 +37,14 @@ cargo test --release --workspace                                 # all CPU-refer
 - Strict free-running 64-token identity isn't achievable against llama.cpp: its activations are quantized. See PLAN change 10.
 - Results are in RESULTS.
 
-**Next: speed** (decode 128 vs llama.cpp 252 tok/s on the 30B):
-1. Host overhead: about 2.3 ms/token between GPU work (record, submit, wait, 600 KB logits readback, CPU argmax). Fix with GPU argmax and re-used command buffers.
-2. Q4_K GEMV efficiency (110–620 GB/s), fused q/k/v and gate/up, fewer barriers.
-3. Flash-style attention: decode drops 128 → 88 tok/s by ~550 tokens of context.
-4. Prefill: dequant + GEMM for dense, grouped-by-expert GEMM for the MoE (346 vs 9613 tok/s).
+**Speed work (2026-11-28).** Decode: 30B 128 → **219 tok/s** (llama.cpp CUDA 252), 8B 90 → 142. Prefill: 30B 378 → 835, 8B 256 → 1082. Details are in the RESULTS "Decode speed pass" and "Prefill GEMM" rows.
+1. ✓ Host overhead 2.3 → 0.15 ms/token: `Session::decode_greedy` records once and resubmits (positions are read from buffers), with GPU argmax and HOST_CACHED readback.
+2. ✓ Q4_K GEMV rewrite (`gemv_q_q4k.comp`: lanes split K, x staged in shared memory). Fusions: QK-norm+RoPE+KV store (`qk_norm_rope`), gate|up concatenated at load (`GateUp::Fused`), RMS norm and SwiGLU folded into GEMV input (`ops::XIn`), residual add as GEMV accumulate.
+3. ✓ Split-KV attention (`attn_split` + `attn_merge`), so long-context decode holds up: 208 tok/s at ~500 tokens.
+4. ✓ (first pass) Prefill: chunks of 8+ tokens use the quantized GEMM `gemm_q` (sub-block dequant while staging). The MoE goes through `moe_group` plus grouped `gemm_q` over a compact tile list. 498-token prompt: 8B 256 → **1082**, 30B 378 → **835 tok/s** (llama.cpp 9613). **Next for prefill:** (a) flash attention for query blocks (25% of 30B prefill: the split-KV decode kernel re-reads K/V per query token); (b) cooperative-matrix (tensor core) GEMM, PLAN Phase 5.1, since scalar FP32 tops out near 8–10 TFLOP/s.
+5. Remaining decode levers: fuse router+top-k, MoE down+combine, q|k|v concat. `vulkan-llm-run --profile` prints per-dispatch GPU time.
+
+After any shader change: re-tune (`vulkan-llm-tune --kernel gemv_q --grid full`; stale rows are dropped by spv_hash) and re-run parity.
 
 Re-run `parity/run.sh ... PHASE=check` after each change. The llama.cpp outputs are committed under `parity/out/<model>/`, so `PHASE=check` needs no llama-server.
 

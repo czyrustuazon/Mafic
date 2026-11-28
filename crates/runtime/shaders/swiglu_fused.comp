@@ -1,0 +1,20 @@
+#version 460
+// SwiGLU over a fused gate|up GEMV output: y is [cols][2n] with gate in [0, n) and up in
+// [n, 2n) of each column; out[c, i] = silu(y[c, i]) · y[c, n + i] is [cols][n].
+
+layout(constant_id = 0) const uint WG_SIZE = 256;
+layout(local_size_x_id = 0) in;
+
+layout(set = 0, binding = 0) readonly buffer Y { float y[]; };
+layout(set = 0, binding = 1) writeonly buffer O { float o[]; };
+
+layout(push_constant) uniform Push { uint n; uint cols; };
+
+void main() {
+    const uint stride = gl_NumWorkGroups.x * WG_SIZE;
+    for (uint idx = gl_GlobalInvocationID.x; idx < n * cols; idx += stride) {
+        const uint c = idx / n, i = idx % n;
+        const float g = y[c * 2u * n + i];
+        o[idx] = g / (1.0 + exp(-g)) * y[c * 2u * n + n + i];
+    }
+}

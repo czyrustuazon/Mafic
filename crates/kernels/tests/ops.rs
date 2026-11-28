@@ -2,7 +2,7 @@
 //! Run with `--release` (the references are slow in debug).
 
 use anyhow::Result;
-use vulkan_llm_kernels::ops::{rope_table, GemvConfigs, Ops};
+use vulkan_llm_kernels::ops::{moe_group_words, rope_table, GemvConfigs, Ops, XIn};
 use vulkan_llm_kernels::quant::{dequantize, f16_to_f32, f32_to_f16, random_weights, QType, QK};
 use vulkan_llm_kernels::reference::test_values;
 use vulkan_llm_kernels::GemvConfig;
@@ -212,25 +212,37 @@ fn attention_causal_gqa() {
     let Some(Env { ctx }) = env() else { return };
     let sub = Submitter::new(&ctx).unwrap();
     let ops = Ops::new(&ctx, GemvConfigs::default()).unwrap();
-    let (t, h, hkv, d, ctx_len, pos0) = (3usize, 8usize, 2usize, 128usize, 300usize, 200usize);
+    // (heads, kv_heads, head_dim, positions): split-KV path with G = 4 and G = 8 (incl.
+    // position 0 → one valid row, most splits empty), and the naive fallback (head_dim 64).
+    let cases: [(usize, usize, usize, &[u32]); 3] =
+        [(8, 2, 128, &[200, 201, 202]), (32, 4, 128, &[0, 37, 299]), (8, 2, 64, &[200, 201, 202])];
+    for (h, hkv, d, positions) in cases {
+        attention_case(&ctx, &sub, &ops, h, hkv, d, positions);
+    }
+}
+
+fn attention_case(ctx: &DeviceContext, sub: &Submitter, ops: &Ops, h: usize, hkv: usize, d: usize, positions: &[u32]) {
+    let (t, ctx_len) = (positions.len(), 300usize);
     let q = test_values(t * h * d, 11);
     let kc = test_values(ctx_len * hkv * d, 12);
     let vc = test_values(ctx_len * hkv * d, 13);
-    let qb = upload_f32(&ctx, &sub, &q).unwrap();
-    let kb = upload_f32(&ctx, &sub, &kc).unwrap();
-    let vb = upload_f32(&ctx, &sub, &vc).unwrap();
-    let out = zeros(&ctx, &sub, t * h * d).unwrap();
-    let scores = zeros(&ctx, &sub, t * h * ctx_len).unwrap();
-    run(&ctx, |rec, ar| {
+    let qb = upload_f32(ctx, sub, &q).unwrap();
+    let kb = upload_f32(ctx, sub, &kc).unwrap();
+    let vb = upload_f32(ctx, sub, &vc).unwrap();
+    let out = zeros(ctx, sub, t * h * d).unwrap();
+    let scratch = Ops::attention_scratch_floats(t as u32, h as u32, d as u32, ctx_len as u32);
+    let scores = zeros(ctx, sub, scratch as usize).unwrap();
+    let pb = upload_u32(ctx, sub, positions).unwrap();
+    run(ctx, |rec, ar| {
         ops.attention(
             rec, ar, qb.whole(), kb.whole(), vb.whole(), out.whole(), scores.whole(),
-            t as u32, h as u32, hkv as u32, d as u32, ctx_len as u32, pos0 as u32,
+            t as u32, h as u32, hkv as u32, d as u32, ctx_len as u32, pb.whole(),
         )
     });
     let scale = 1.0 / (d as f64).sqrt();
     let mut want = vec![0f64; t * h * d];
     for ti in 0..t {
-        let n_kv = pos0 + ti + 1;
+        let n_kv = positions[ti] as usize + 1;
         for hi in 0..h {
             let g = hi / (h / hkv);
             let qrow = &q[(ti * h + hi) * d..][..d];
@@ -249,7 +261,7 @@ fn attention_causal_gqa() {
             }
         }
     }
-    assert_close(&read_f32(&sub, &out), &want, 1e-4, 1e-5, "attention");
+    assert_close(&read_f32(sub, &out), &want, 1e-4, 1e-5, &format!("attention h={h} hkv={hkv} d={d}"));
 }
 
 #[test]
@@ -322,4 +334,167 @@ fn swiglu_add_combine() {
         })
         .collect();
     assert_close(&read_f32(&sub, &xb), &want, 1e-5, 1e-6, "moe_combine");
+}
+
+#[test]
+fn kv_store_scatter() {
+    let Some(Env { ctx }) = env() else { return };
+    let sub = Submitter::new(&ctx).unwrap();
+    let ops = Ops::new(&ctx, GemvConfigs::default()).unwrap();
+    let (t, width, rows) = (3usize, 1024usize, 10usize);
+    let k = test_values(t * width, 21);
+    let v = test_values(t * width, 22);
+    let positions = [7u32, 2, 9];
+    let (kb, vb) = (upload_f32(&ctx, &sub, &k).unwrap(), upload_f32(&ctx, &sub, &v).unwrap());
+    let pb = upload_u32(&ctx, &sub, &positions).unwrap();
+    let kc = upload_f32(&ctx, &sub, &vec![0.0; rows * width]).unwrap();
+    let vc = upload_f32(&ctx, &sub, &vec![0.0; rows * width]).unwrap();
+    run(&ctx, |rec, ar| {
+        ops.kv_store(rec, ar, kb.whole(), vb.whole(), kc.whole(), vc.whole(), pb.whole(), t as u32, width as u32)
+    });
+    let (gk, gv) = (read_f32(&sub, &kc), read_f32(&sub, &vc));
+    for (src, got) in [(&k, &gk), (&v, &gv)] {
+        let mut want = vec![0f64; rows * width];
+        for (ti, &p) in positions.iter().enumerate() {
+            for i in 0..width {
+                want[p as usize * width + i] = src[ti * width + i] as f64;
+            }
+        }
+        assert_close(got, &want, 0.0, 0.0, "kv_store");
+    }
+}
+
+#[test]
+fn argmax_ties_lowest() {
+    let Some(Env { ctx }) = env() else { return };
+    let sub = Submitter::new(&ctx).unwrap();
+    let ops = Ops::new(&ctx, GemvConfigs::default()).unwrap();
+    let n = 151_936usize;
+    let mut x = test_values(n, 31);
+    for (i, want) in [(100_000usize, 100_000u32), (5, 5)] {
+        // Plant the maximum at `i` and again at a higher index: the lower one must win.
+        x[i] = 50.0;
+        x[n - 1] = 50.0;
+        let xb = upload_f32(&ctx, &sub, &x).unwrap();
+        let out = upload_u32(&ctx, &sub, &[u32::MAX]).unwrap();
+        run(&ctx, |rec, ar| ops.argmax(rec, ar, xb.whole(), out.whole(), n as u32));
+        assert_eq!(read_u32(&sub, &out)[0], want);
+    }
+}
+
+#[test]
+fn gemv_fused_inputs() {
+    let Some(Env { ctx }) = env() else { return };
+    let sub = Submitter::new(&ctx).unwrap();
+    let ops = Ops::new(&ctx, GemvConfigs::default()).unwrap();
+    let silu = |g: f64| g / (1.0 + (-g).exp());
+    for q in QTYPES {
+        for k in [768usize, 2048, 4352] {
+            let (experts, n, eps) = (3usize, 300usize, 1e-6f32);
+            let wb = random_weights(q, experts * n, k, 7);
+            let wf = dequantize(q, &wb);
+            let w = upload(&ctx, &sub, &wb).unwrap();
+            let dot = |e: usize, r: usize, x: &[f64]| -> f64 {
+                (0..k).map(|i| wf[(e * n + r) * k + i] as f64 * x[i]).sum()
+            };
+
+            // RMS norm fused + accumulate: y += W · rmsnorm(x) · g, 2 dense columns.
+            let x = test_values(2 * k, 3);
+            let g = test_values(k, 4);
+            let y0 = test_values(2 * n, 5);
+            let (xb, gb) = (upload_f32(&ctx, &sub, &x).unwrap(), upload_f32(&ctx, &sub, &g).unwrap());
+            let y = upload_f32(&ctx, &sub, &y0).unwrap();
+            let xin = XIn::RmsNorm { weight: gb.whole(), eps };
+            run(&ctx, |rec, ar| {
+                ops.gemv_ex(rec, ar, q, w.whole(), xb.whole(), xin, y.whole(), None, n as u32, k as u32, 2, 1, true)
+            });
+            let mut want = Vec::new();
+            for col in 0..2 {
+                let row = &x[col * k..(col + 1) * k];
+                let ms = row.iter().map(|&v| v as f64 * v as f64).sum::<f64>() / k as f64;
+                let r = 1.0 / (ms + eps as f64).sqrt();
+                let xn: Vec<f64> = row.iter().zip(&g).map(|(&a, &b)| a as f64 * r * b as f64).collect();
+                want.extend((0..n).map(|rw| y0[col * n + rw] as f64 + dot(0, rw, &xn)));
+            }
+            assert_close(&read_f32(&sub, &y), &want, 1e-4, 1e-4, &format!("gemv rmsnorm+acc {} k={k}", q.label()));
+
+            // SwiGLU fused: 3 slots, x rows are [gate | up] (2k), experts [2, 0, 1].
+            let ids = [2u32, 0, 1];
+            let gu = test_values(3 * 2 * k, 6);
+            let (gub, idb) = (upload_f32(&ctx, &sub, &gu).unwrap(), upload_u32(&ctx, &sub, &ids).unwrap());
+            let y = zeros(&ctx, &sub, 3 * n).unwrap();
+            run(&ctx, |rec, ar| {
+                ops.gemv_ex(rec, ar, q, w.whole(), gub.whole(), XIn::SwiGlu, y.whole(), Some(idb.whole()), n as u32, k as u32, 3, 1, false)
+            });
+            let mut want = Vec::new();
+            for (s, &e) in ids.iter().enumerate() {
+                let row = &gu[s * 2 * k..(s + 1) * 2 * k];
+                let a: Vec<f64> = (0..k).map(|i| silu(row[i] as f64) * row[k + i] as f64).collect();
+                want.extend((0..n).map(|rw| dot(e as usize, rw, &a)));
+            }
+            assert_close(&read_f32(&sub, &y), &want, 1e-4, 1e-4, &format!("gemv swiglu {} k={k}", q.label()));
+        }
+    }
+}
+
+#[test]
+fn gemm_q_dense_and_grouped() {
+    let Some(Env { ctx }) = env() else { return };
+    let sub = Submitter::new(&ctx).unwrap();
+    let ops = Ops::new(&ctx, GemvConfigs::default()).unwrap();
+    for q in QTYPES {
+        for k in [768usize, 2048] {
+            let (experts, n) = (5usize, 200usize);
+            let wb = random_weights(q, experts * n, k, 17);
+            let wf = dequantize(q, &wb);
+            let w = upload(&ctx, &sub, &wb).unwrap();
+            let dot = |e: usize, r: usize, x: &[f32]| -> f64 {
+                (0..k).map(|i| wf[(e * n + r) * k + i] as f64 * x[i] as f64).sum()
+            };
+
+            // Dense, 70 rows (ragged vs the 64-row tile), accumulate onto c0.
+            let m = 70usize;
+            let a = test_values(m * k, 18);
+            let c0 = test_values(m * n, 19);
+            let (ab, cb) = (upload_f32(&ctx, &sub, &a).unwrap(), upload_f32(&ctx, &sub, &c0).unwrap());
+            run(&ctx, |rec, ar| {
+                ops.gemm_q(rec, ar, q, w.whole(), ab.whole(), cb.whole(), None, m as u32, n as u32, k as u32, 1, true)
+            });
+            let want: Vec<f64> =
+                (0..m).flat_map(|r| (0..n).map(move |j| (r, j))).map(|(r, j)| c0[r * n + j] as f64 + dot(0, j, &a[r * k..(r + 1) * k])).collect();
+            assert_close(&read_f32(&sub, &cb), &want, 1e-4, 1e-4, &format!("gemm_q dense {} k={k}", q.label()));
+
+            // Grouped: 40 tokens × top-2 = 80 slots over 5 experts; A rows are tokens (x_div 2).
+            let (tokens, top) = (40usize, 2usize);
+            let slots = tokens * top;
+            let ids: Vec<u32> = (0..slots).map(|s| ((s * 7 + s / 3) % experts) as u32).collect();
+            let idb = upload_u32(&ctx, &sub, &ids).unwrap();
+            let grp = upload_u32(&ctx, &sub, &vec![u32::MAX; moe_group_words(slots as u32, experts as u32) as usize]).unwrap();
+            let yb = zeros(&ctx, &sub, slots * n).unwrap();
+            run(&ctx, |rec, ar| {
+                ops.moe_group(rec, ar, idb.whole(), grp.whole(), slots as u32, experts as u32)?;
+                rec.barrier();
+                ops.gemm_q(rec, ar, q, w.whole(), ab.whole(), yb.whole(), Some((grp.whole(), experts as u32)), slots as u32, n as u32, k as u32, top as u32, false)
+            });
+            let want: Vec<f64> = (0..slots)
+                .flat_map(|s| (0..n).map(move |j| (s, j)))
+                .map(|(s, j)| dot(ids[s] as usize, j, &a[(s / top) * k..(s / top + 1) * k]))
+                .collect();
+            assert_close(&read_f32(&sub, &yb), &want, 1e-4, 1e-4, &format!("gemm_q grouped {} k={k}", q.label()));
+
+            // The grouping itself: counts, exclusive offsets, every slot listed under its expert.
+            let g = read_u32(&sub, &grp);
+            let mut seen = vec![false; slots];
+            for e in 0..experts {
+                assert_eq!(g[e] as usize, ids.iter().filter(|&&x| x as usize == e).count());
+                assert_eq!(g[experts + e], g[..e].iter().sum::<u32>());
+                for i in 0..g[e] {
+                    let s = g[2 * experts + (g[experts + e] + i) as usize] as usize;
+                    assert_eq!(ids[s] as usize, e);
+                    seen[s] = true;
+                }
+            }
+            assert!(seen.iter().all(|&b| b));
+        }
+    }
 }

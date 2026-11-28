@@ -2,9 +2,10 @@
 // M6: naive causal GQA attention over the KV cache, one workgroup per (token, head).
 //
 //   q:   [T][H][D]            (already QK-normed + RoPE'd)
-//   k,v: [ctx][Hkv][D] cache  (positions 0 .. pos0 + T - 1 valid)
+//   k,v: [ctx][Hkv][D] cache
 //   out: [T][H][D]
-//   token t sits at position pos0 + t and attends to positions 0 ..= pos0 + t.
+//   pos: [T] positions; token t attends to cache positions 0 ..= pos[t]. Reading positions
+//   from a buffer (not a push constant) keeps a decode command buffer reusable.
 //
 // Pass 1 writes scaled scores to `scores[(t*H + h) * ctx + j]` and finds the max; pass 2
 // exponentiates and sums; pass 3 forms the weighted sum of V with one thread per output
@@ -22,13 +23,13 @@ layout(set = 0, binding = 1) readonly buffer K { float kc[]; };
 layout(set = 0, binding = 2) readonly buffer V { float vc[]; };
 layout(set = 0, binding = 3) writeonly buffer O { float o[]; };
 layout(set = 0, binding = 4) buffer S { float scores[]; };
+layout(set = 0, binding = 5) readonly buffer P { uint pos[]; };
 
 layout(push_constant) uniform Push {
     uint n_heads;
     uint n_kv_heads;
     uint head_dim;
     uint ctx;
-    uint pos0;
     float scale;
 };
 
@@ -69,7 +70,7 @@ void main() {
     const uint h = row % n_heads;
     const uint g = h / (n_heads / n_kv_heads);
     const uint tid = gl_LocalInvocationID.x;
-    const uint n_kv = pos0 + t + 1u;
+    const uint n_kv = pos[t] + 1u;
     const uint kv_stride = n_kv_heads * head_dim;
     const uint sbase = row * ctx;
 

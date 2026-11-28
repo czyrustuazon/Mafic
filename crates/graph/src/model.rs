@@ -99,8 +99,26 @@ pub struct Weight<'a> {
 }
 
 pub enum Ffn<'a> {
-    Dense { gate: Weight<'a>, up: Weight<'a>, down: Weight<'a> },
-    Moe { router: Weight<'a>, gate: Weight<'a>, up: Weight<'a>, down: Weight<'a> },
+    Dense { gate_up: GateUp<'a>, down: Weight<'a> },
+    Moe { router: Weight<'a>, gate_up: GateUp<'a>, down: Weight<'a> },
+}
+
+/// FFN gate and up projections. When both have the same type they are concatenated at load
+/// time, per expert, into one `[experts][2n][k]` matrix (gate rows, then up rows), so one
+/// GEMV computes both and the result feeds `swiglu_fused`.
+pub enum GateUp<'a> {
+    /// `n` = 2 × FFN width.
+    Fused(Weight<'a>),
+    Separate { gate: Weight<'a>, up: Weight<'a> },
+}
+
+impl<'a> GateUp<'a> {
+    fn weights(&self) -> Vec<&Weight<'a>> {
+        match self {
+            GateUp::Fused(w) => vec![w],
+            GateUp::Separate { gate, up } => vec![gate, up],
+        }
+    }
 }
 
 pub struct Layer<'a> {
@@ -168,6 +186,38 @@ impl<'a> Loader<'a, '_> {
         self.bytes += len;
         Ok(Weight { q, buf, k, n, experts })
     }
+
+    /// Load gate + up, concatenated per expert when their types and shapes match.
+    fn load_gate_up(&mut self, gate: &str, up: &str) -> Result<GateUp<'a>> {
+        let tg = self.g.tensor(gate).with_context(|| format!("missing tensor {gate}"))?.clone();
+        let tu = self.g.tensor(up).with_context(|| format!("missing tensor {up}"))?.clone();
+        let (lg, lu) = (tg.bytes().context("tensor size")?, tu.bytes().context("tensor size")?);
+        if tg.ggml_type != tu.ggml_type || tg.dims != tu.dims || lg + lu > self.max_alloc {
+            return Ok(GateUp::Separate { gate: self.load(gate)?, up: self.load(up)? });
+        }
+        let q = qtype(&tg)?;
+        let k = tg.dims[0] as u32;
+        let n = tg.dims.get(1).copied().unwrap_or(1) as u32;
+        let experts = tg.dims.get(2).copied().unwrap_or(1) as u32;
+        let per = lg / experts as u64; // bytes of one expert's matrix
+        let buf = DeviceBuffer::new(self.ctx, (lg + lu).next_multiple_of(16))?;
+        const CHUNK: u64 = 64 << 20;
+        let mut tmp = vec![0u8; CHUNK.min(per) as usize];
+        for e in 0..experts as u64 {
+            for (i, t) in [&tg, &tu].into_iter().enumerate() {
+                let (src0, dst0) = (e * per, e * 2 * per + i as u64 * per);
+                let mut off = 0;
+                while off < per {
+                    let nb = CHUNK.min(per - off) as usize;
+                    self.g.read_range(t, src0 + off, &mut tmp[..nb])?;
+                    self.sub.upload_at(&buf, dst0 + off, &tmp[..nb])?;
+                    off += nb as u64;
+                }
+            }
+        }
+        self.bytes += lg + lu;
+        Ok(GateUp::Fused(Weight { q, buf, k, n: 2 * n, experts }))
+    }
 }
 
 impl<'a> Model<'a> {
@@ -185,14 +235,12 @@ impl<'a> Model<'a> {
             let p = |s: &str| format!("blk.{i}.{s}.weight");
             let ffn = match cfg.arch {
                 Arch::Qwen3 => Ffn::Dense {
-                    gate: l.load(&p("ffn_gate"))?,
-                    up: l.load(&p("ffn_up"))?,
+                    gate_up: l.load_gate_up(&p("ffn_gate"), &p("ffn_up"))?,
                     down: l.load(&p("ffn_down"))?,
                 },
                 Arch::Qwen3Moe => Ffn::Moe {
                     router: l.load(&p("ffn_gate_inp"))?,
-                    gate: l.load(&p("ffn_gate_exps"))?,
-                    up: l.load(&p("ffn_up_exps"))?,
+                    gate_up: l.load_gate_up(&p("ffn_gate_exps"), &p("ffn_up_exps"))?,
                     down: l.load(&p("ffn_down_exps"))?,
                 },
             };
@@ -227,13 +275,13 @@ impl<'a> Model<'a> {
                 v.push((w.q, w.n, w.k));
             }
             match &l.ffn {
-                Ffn::Dense { gate, up, down } => {
-                    for w in [gate, up, down] {
+                Ffn::Dense { gate_up, down } => {
+                    for w in gate_up.weights().into_iter().chain([down]) {
                         v.push((w.q, w.n, w.k));
                     }
                 }
-                Ffn::Moe { router, gate, up, down } => {
-                    for w in [router, gate, up, down] {
+                Ffn::Moe { router, gate_up, down } => {
+                    for w in gate_up.weights().into_iter().chain([router, down]) {
                         v.push((w.q, w.n, w.k));
                     }
                 }

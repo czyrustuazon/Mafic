@@ -62,8 +62,8 @@ impl<'a> QGemvProblem<'a> {
             ctx,
             &KernelDesc {
                 shader: shader(&name).with_context(|| format!("{name} not embedded"))?,
-                storage_buffers: 4,
-                push_constant_bytes: 16,
+                storage_buffers: crate::ops::GEMV_BUFFERS,
+                push_constant_bytes: crate::ops::GEMV_PUSH_BYTES,
                 spec_constants: &[(0, cfg.wg_size), (1, cfg.rows)],
                 required_subgroup_size: Some(SUBGROUP_SIZE),
                 workgroup_size_x: cfg.wg_size,
@@ -75,14 +75,14 @@ impl<'a> QGemvProblem<'a> {
             "{groups} workgroups exceed the device limit"
         );
         sub.upload(&self.y, bytemuck::cast_slice(&vec![f32::NAN; self.n as usize]))?;
-        let push: Vec<u8> = [self.n, self.k, 1, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let push: Vec<u8> = [self.n, self.k, 1, 0, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
         let mut rec = Recorder::new(ctx)?;
         let mut arena = DescriptorArena::new(ctx);
         let mut times = Vec::with_capacity(timing.runs);
         for i in 0..timing.warmup + timing.runs {
             arena.reset()?;
             let w = &self.weights[i % self.weights.len()];
-            let set = arena.bind(&pipe, &[w.whole(), self.x.whole(), self.y.whole(), w.whole()])?;
+            let set = arena.bind(&pipe, &[w.whole(), self.x.whole(), self.y.whole(), w.whole(), w.whole()])?;
             rec.begin()?;
             rec.dispatch(&pipe, set, [groups, 1, 1], &push)?;
             let t = rec.submit_wait()?.context("no GPU timestamps")?;

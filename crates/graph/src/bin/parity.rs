@@ -186,14 +186,14 @@ fn main() -> Result<()> {
 
     // --- our free-running greedy continuation ---
     let mut ours = Vec::new();
-    let mut l = sess.forward(&ids)?;
+    // (decode_greedy: the cached command buffer + GPU argmax path)
+    let mut t = argmax(&sess.forward(&ids)?);
     for _ in 0..n_gen {
-        let t = argmax(&l);
         ours.push(t);
         if tok.is_eog(t) {
             break;
         }
-        l = sess.forward(&[t])?;
+        t = sess.decode_greedy(t)?;
     }
 
     // Continuation to teacher-force: llama.cpp's when given, else ours.

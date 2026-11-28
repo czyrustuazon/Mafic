@@ -1,0 +1,63 @@
+#version 460
+// Group MoE slots by expert for the grouped prefill GEMM (single workgroup).
+//   ids:  [S] expert of each slot (S = tokens × k, from moe_route)
+//   grp:  [0, E) counts, [E, 2E) offsets (exclusive prefix sum), [2E, 2E+S) slot ids
+//         listed per expert (order within an expert is arbitrary; outputs do not depend on it),
+//         then [2E+S, 2E+S+tile_cap) GEMM tiles: e | (m0 << 8) per BM rows of each expert,
+//         0xFFFFFFFF after the last
+
+layout(local_size_x = 1024) in;
+
+layout(set = 0, binding = 0) readonly buffer Ids { uint ids[]; };
+layout(set = 0, binding = 1) writeonly buffer Grp { uint grp[]; };
+
+layout(push_constant) uniform Push {
+    uint slots;
+    uint n_expert;
+    uint bm;       // grouped GEMM tile height
+    uint tile_cap; // tile list capacity (= grid y of the grouped GEMM)
+};
+
+shared uint cnt[256];
+shared uint off[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    for (uint e = tid; e < n_expert; e += 1024u) {
+        cnt[e] = 0u;
+    }
+    barrier();
+    for (uint s = tid; s < slots; s += 1024u) {
+        atomicAdd(cnt[ids[s]], 1u);
+    }
+    barrier();
+    if (tid == 0u) {
+        uint acc = 0u;
+        for (uint e = 0; e < n_expert; ++e) {
+            off[e] = acc;
+            acc += cnt[e];
+        }
+        uint tl = 0u;
+        const uint tbase = 2u * n_expert + slots;
+        for (uint e = 0; e < n_expert; ++e) {
+            for (uint m0 = 0; m0 < cnt[e] && tl < tile_cap; m0 += bm) {
+                grp[tbase + tl++] = e | (m0 << 8);
+            }
+        }
+        for (; tl < tile_cap; ++tl) {
+            grp[tbase + tl] = 0xFFFFFFFFu;
+        }
+    }
+    barrier();
+    for (uint e = tid; e < n_expert; e += 1024u) {
+        grp[e] = cnt[e];
+        grp[n_expert + e] = off[e];
+        cnt[e] = 0u; // reused as the per-expert cursor
+    }
+    barrier();
+    for (uint s = tid; s < slots; s += 1024u) {
+        const uint e = ids[s];
+        const uint p = atomicAdd(cnt[e], 1u);
+        grp[2u * n_expert + off[e] + p] = s;
+    }
+}
