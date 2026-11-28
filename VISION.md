@@ -23,6 +23,8 @@ You do **not** “kill CUDA” in year one. You **take pie** in segments CUDA se
 
 CUDA stays default in **max-benchmark H100** land until you are within striking distance on **their** hardware *and* clearly ahead in **your** wedge. Both matter for narrative; wedge comes first for solo bandwidth.
 
+**Second slice (year 2+): GenAI beyond text.** Once the LLM path is public and reproducible, the same runtime takes on vision-language, image generation, speech-to-text, text-to-speech and video. These are the models where people feel CUDA lock-in most, for example image generation on AMD. The bar is to **rival** the CUDA stacks (diffusers/ComfyUI, faster-whisper, llama.cpp `mtmd`): quality parity, ≥ 0.8× on NVIDIA, and wins under a VRAM cap and against ROCm. Plan: [docs/PLAN.md § Phase 6](docs/PLAN.md#phase-6--genai-beyond-text-year-2).
+
 ## Product definition
 
 | Piece | Choice |
@@ -30,7 +32,7 @@ CUDA stays default in **max-benchmark H100** land until you are within striking 
 | Core language | **Rust** (device, graph, paging, server in one artifact) |
 | GPU IR | **SPIR-V** compute, subgroup **32** |
 | API | Library + `serve` binary (OpenAI-compatible HTTP later) |
-| Models | **GGUF** first (intersect with market) |
+| Models | **GGUF** first (intersect with market); **safetensors** added for diffusion/audio/video in Phase 6 |
 | Differentiator | **Residency planner + PCIe streaming** integrated with graph execution |
 | Tuning | **Autotuner from first GEMM** → versioned **profile DB** (not hand-YAML forever) |
 
@@ -43,6 +45,7 @@ CUDA stays default in **max-benchmark H100** land until you are within striking 
 ## Non-goals (solo scope guard)
 
 - Training, fine-tuning, or CUDA compatibility layers.
+- Acting as a PyTorch backend / device (ATen op coverage, autograd). Per-op dispatch would forfeit the whole-graph residency planning that is the wedge. Revisit only post-v1.0 and only as a narrow inference-only integration (PyO3 bindings, or an ExecuTorch/`torch.compile` delegate that hands whole subgraphs to the runtime).
 - Winning every MLPerf row in v0.1.
 - Multi-GPU NCCL-class collective library before single-GPU decode is excellent.
 - Supporting every quant and architecture on day one.
@@ -55,6 +58,7 @@ CUDA stays default in **max-benchmark H100** land until you are within striking 
 | v0.2 | **8–16 GB VRAM cap** with paging; beat llama.cpp on **throughput under cap** |
 | v0.3 | **Radeon Pro** same SPIR-V; profile DB picks AMD winners without shader changes |
 | v1.0 | Public leaderboard / blog reproducibility; strangers run your binary without CUDA |
+| v2.x | Image generation + one more modality match CUDA quality, win under a VRAM cap and beat ROCm on AMD; reproducible GenAI benches |
 
 ## Ethics / positioning
 
