@@ -5,8 +5,6 @@
 
 ## ▶ Resume here (2026-11-28, after M8)
 
-> **⚠ Uncommitted work (if this note is still here).** M4b–M8 were written while GPG signing was blocked: commits are signed (`commit.gpgsign=true`) and gpg-agent's passphrase cache had expired, so `git commit` hung on pinentry. Unlock the key (e.g. `echo test | gpg --clearsign` in your own terminal), then commit everything (M4b, M5, M6, M6a, M7, M8) and delete this note.
-
 **What runs now:**
 
 ```text
