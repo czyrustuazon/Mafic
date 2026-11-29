@@ -66,10 +66,34 @@ fn ew_groups(n: u32) -> u32 {
     n.div_ceil(EW_WG).clamp(1, EW_MAX_GROUPS)
 }
 
-/// `gemv_q_*` interface: bindings W, X, Y, Ids, G; push n, k, x_div, use_ids, accumulate,
-/// xmode, eps (shaders/gemv_q.glsl, gemv_q_q4k.comp).
-pub const GEMV_BUFFERS: u32 = 5;
-pub const GEMV_PUSH_BYTES: u32 = 28;
+/// `gemv_q_*` interface: bindings W, X, Y, Ids, G, Map; push n, k, x_div, use_ids, accumulate,
+/// xmode, eps, use_map (shaders/gemv_q.glsl, gemv_q_q4k.comp, emap.glsl).
+pub const GEMV_BUFFERS: u32 = 6;
+pub const GEMV_PUSH_BYTES: u32 = 32;
+/// `gemm_q_*` / `gemm_qcm_*` interface: bindings W, A, C, G, Map; push m, n, k, x_div,
+/// grouped, accumulate, use_map.
+const GEMM_BUFFERS: u32 = 5;
+const GEMM_PUSH_BYTES: u32 = 28;
+
+/// M13 expert residency for one MoE projection pass (shaders/emap.glsl): `map` holds the
+/// layer's `n_expert` u32 entries (index in the bound weights, bit 31 = cold) and `pass`
+/// selects which experts this dispatch computes.
+#[derive(Clone, Copy)]
+pub struct EMap {
+    pub map: BufferRange,
+    pub pass: EPass,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EPass {
+    /// Experts resident in the bound (VRAM pool) weights.
+    Hot = 1,
+    /// Cold experts (bound weights: pinned host memory or a VRAM slot holding them).
+    Cold = 2,
+}
+
+/// Bit 31 of an expert map entry: the expert is cold.
+pub const EMAP_COLD: u32 = 1 << 31;
 
 /// GEMV input transform (fused into the GEMV's x loads; shaders/gemv_xin.glsl).
 #[derive(Clone, Copy)]
@@ -186,7 +210,7 @@ impl<'a> Ops<'a> {
         let gq = |name: &str| -> Result<[Pipeline<'a>; 2]> {
             let p = |t: &GemmConfig| {
                 let spec = [(0, t.wg_size()), (1, t.bm), (2, t.bn), (3, t.bk), (4, t.tm), (5, t.tn)];
-                pipeline(ctx, name, 4, 24, &spec, false, t.wg_size())
+                pipeline(ctx, name, GEMM_BUFFERS, GEMM_PUSH_BYTES, &spec, false, t.wg_size())
             };
             Ok([p(&GEMM_Q_DENSE)?, p(&GEMM_Q_GROUPED)?])
         };
@@ -220,7 +244,7 @@ impl<'a> Ops<'a> {
             swiglu_fused: ew("swiglu_fused", 2, 8)?,
             gemm_q: [gq("gemm_q_f32")?, gq("gemm_q_q4k")?, gq("gemm_q_q6k")?],
             gemm_cm: if ctx.coopmat_f16 {
-                let p = |name: &str| pipeline(ctx, name, 4, 24, &[], true, 256);
+                let p = |name: &str| pipeline(ctx, name, GEMM_BUFFERS, GEMM_PUSH_BYTES, &[], true, 256);
                 Some([
                     [p("gemm_qcm_f32")?, p("gemm_qcm_g_f32")?],
                     [p("gemm_qcm_q4k")?, p("gemm_qcm_g_q4k")?],
@@ -277,7 +301,31 @@ impl<'a> Ops<'a> {
         x_div: u32,
         accumulate: bool,
     ) -> Result<()> {
+        self.gemv_mapped(rec, arena, q, w, x, xin, y, ids, None, n, k, columns, x_div, accumulate)
+    }
+
+    /// [`Self::gemv_ex`] with M13 expert residency: with `emap` (requires `ids`), only the
+    /// columns whose expert is in `emap.pass` are computed, reading `w` at the mapped index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_mapped(
+        &self,
+        rec: &mut Recorder,
+        arena: &mut DescriptorArena,
+        q: QType,
+        w: BufferRange,
+        x: BufferRange,
+        xin: XIn,
+        y: BufferRange,
+        ids: Option<BufferRange>,
+        emap: Option<EMap>,
+        n: u32,
+        k: u32,
+        columns: u32,
+        x_div: u32,
+        accumulate: bool,
+    ) -> Result<()> {
         ensure!(k as usize % QK == 0, "gemv: K={k} must be a multiple of {QK}");
+        ensure!(emap.is_none() || ids.is_some(), "gemv: an expert map needs expert ids");
         ensure!(x_div >= 1 && columns >= 1, "gemv: bad columns/x_div");
         let idx = self.gemv_by_shape.get(&(q, n, k)).copied().unwrap_or(qi(q));
         let (_, cfg, p) = &self.gemv[idx];
@@ -286,9 +334,9 @@ impl<'a> Ops<'a> {
             XIn::RmsNorm { weight, eps } => (1, weight, eps),
             XIn::SwiGlu => (2, w, 0.0),
         };
-        let set = arena.bind(p, &[w, x, y, ids.unwrap_or(w), g])?;
+        let set = arena.bind(p, &[w, x, y, ids.unwrap_or(w), g, emap.map_or(w, |m| m.map)])?;
         let groups_x = n.div_ceil(cfg.rows_per_workgroup());
-        let pc = [n, k, x_div, ids.is_some() as u32, accumulate as u32, mode, eps.to_bits()];
+        let pc = [n, k, x_div, ids.is_some() as u32, accumulate as u32, mode, eps.to_bits(), emap.map_or(0, |m| m.pass as u32)];
         rec.dispatch(p, set, [groups_x, columns, 1], &push(&pc))
     }
 
@@ -575,7 +623,30 @@ impl<'a> Ops<'a> {
         x_div: u32,
         accumulate: bool,
     ) -> Result<()> {
+        self.gemm_q_mapped(rec, arena, q, w, a, c, groups, None, m, n, k, x_div, accumulate)
+    }
+
+    /// [`Self::gemm_q`] with M13 expert residency (grouped only): tiles whose expert is not
+    /// in `emap.pass` exit; the others read `w` at the mapped index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_q_mapped(
+        &self,
+        rec: &mut Recorder,
+        arena: &mut DescriptorArena,
+        q: QType,
+        w: BufferRange,
+        a: BufferRange,
+        c: BufferRange,
+        groups: Option<(BufferRange, u32)>,
+        emap: Option<EMap>,
+        m: u32,
+        n: u32,
+        k: u32,
+        x_div: u32,
+        accumulate: bool,
+    ) -> Result<()> {
         ensure!(k as usize % QK == 0, "gemm_q: K={k} must be a multiple of {QK}");
+        ensure!(emap.is_none() || groups.is_some(), "gemm_q: an expert map needs grouped slots");
         let (p, cfg) = match (&self.gemm_cm, groups) {
             (Some(cm), None) => (&cm[qi(q)][0], GEMM_CM),
             (Some(cm), Some(_)) => (&cm[qi(q)][1], GEMM_CM_GROUPED),
@@ -583,12 +654,12 @@ impl<'a> Ops<'a> {
             (None, Some(_)) => (&self.gemm_q[qi(q)][1], GEMM_Q_GROUPED),
         };
         let (g, experts) = groups.unwrap_or((w, 0));
-        let set = arena.bind(p, &[w, a, c, g])?;
+        let set = arena.bind(p, &[w, a, c, g, emap.map_or(w, |e| e.map)])?;
         let grid = match groups {
             None => [n.div_ceil(cfg.bn), m.div_ceil(cfg.bm), 1],
             Some(_) => [n.div_ceil(cfg.bn), moe_tile_cap(m, experts, self.grouped_bm()), 1],
         };
-        rec.dispatch(p, set, grid, &push(&[m, n, k, x_div, experts, accumulate as u32]))
+        rec.dispatch(p, set, grid, &push(&[m, n, k, x_div, experts, accumulate as u32, emap.map_or(0, |e| e.pass as u32)]))
     }
 
     /// Rows per grouped-GEMM tile (the tile list from moe_group must match the GEMM used).

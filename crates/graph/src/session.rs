@@ -13,7 +13,7 @@
 use anyhow::{ensure, Result};
 use std::time::Instant;
 
-use vulkan_llm_kernels::ops::{moe_group_words, rope_table, GemvConfigs, Ops, XIn};
+use vulkan_llm_kernels::ops::{moe_group_words, rope_table, EMap, EPass, GemvConfigs, Ops, XIn, EMAP_COLD};
 use vulkan_llm_kernels::profile::KernelProfiles;
 use vulkan_llm_runtime::{
     AsRange, BufferRange, CopyQueue, DescriptorArena, DeviceBuffer, DeviceContext, HostBuffer, MemClass, Recorder, Timeline,
@@ -89,6 +89,33 @@ struct Graph<'a, 'm> {
     logits_host: HostBuffer<'a>,
     next: HostBuffer<'a>,
     capture: Option<Capture<'a>>,
+    /// M13 (models with cold experts): the expert maps the MoE kernels read, `[layer]` at
+    /// `emap_stride` bytes each (written by the host between submits), and every MoE
+    /// layer's routed expert ids of the last call, `[layer][max_batch * k]`.
+    emap: Option<HostBuffer<'a>>,
+    emap_stride: u64,
+    route_ids: Option<HostBuffer<'a>>,
+}
+
+/// M13 placement of one partially resident MoE layer's experts (host-side truth; mirrored
+/// into the GPU map after every change).
+struct LayerRes {
+    /// Logical expert → map entry (pool index, or EMAP_COLD | host entry).
+    map: Vec<u32>,
+    /// Pool index → logical expert.
+    pool_owner: Vec<u32>,
+    /// Free host entries.
+    free: Vec<u32>,
+    /// Decayed selection counts per logical expert.
+    score: Vec<f32>,
+}
+
+/// Swap statistics since the session started.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ResidencyStats {
+    pub swaps: u64,
+    pub swap_bytes: u64,
+    pub swap_ms: f64,
 }
 
 pub struct Session<'a, 'm> {
@@ -106,7 +133,9 @@ pub struct Session<'a, 'm> {
     /// stream's timeline, signalled at each split.
     copyq: Option<CopyQueue<'a>>,
     csem: Timeline<'a>,
-    /// Next position to fill.
+    /// M13: per layer, the placement of its experts (None: all resident).
+    res: Vec<Option<LayerRes>>,
+    pub res_stats: ResidencyStats,
     /// Next position to fill in sequence 0 (single-sequence API).
     pub pos: u32,
     seq_pos: Vec<u32>,
@@ -124,6 +153,32 @@ const GEMM_MIN_TOKENS: u32 = 24;
 /// GEMM threshold, overridable with VULKAN_LLM_GEMM_MIN for experiments.
 fn gemm_min_tokens() -> u32 {
     std::env::var("VULKAN_LLM_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(GEMM_MIN_TOKENS)
+}
+
+/// M13: chunks of at least this many tokens copy a partially resident layer's cold experts
+/// into a VRAM slot (transfer queue, overlapped); shorter ones read the cold experts they
+/// route to in place from pinned memory. Once the pools hold each layer's hot experts, even
+/// a 64-row decode step touches few cold ones (30B at a 16 GB cap, B=64: 618 tok/s in place
+/// vs 250 copying every cold expert); a 512-token prefill chunk touches most of them (copy
+/// 1957 vs in place 1314 tok/s), and a 128-token one is still better in place (1190 vs 490).
+const COPY_MIN_TOKENS: u32 = 256;
+
+fn copy_min_tokens() -> u32 {
+    std::env::var("VULKAN_LLM_COPY_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(COPY_MIN_TOKENS)
+}
+
+/// M13: most expert swaps per call (rebalance after each forward call); per layer it is also
+/// capped by its free host entries. VULKAN_LLM_PROMOTE overrides (0 disables swapping).
+const PROMOTE_PER_CALL: usize = 64;
+/// Score decay per forward call, and the margin a cold expert's score must beat the
+/// weakest pool expert's by to be swapped in (hysteresis against thrashing).
+const SCORE_DECAY: f32 = 0.9;
+const SWAP_MARGIN: f32 = 1.0;
+/// Rebalance rounds after a prefill (each round swaps up to the spares of every layer).
+const SETTLE_ROUNDS: usize = 16;
+
+fn promote_per_call() -> usize {
+    std::env::var("VULKAN_LLM_PROMOTE").ok().and_then(|v| v.parse().ok()).unwrap_or(PROMOTE_PER_CALL)
 }
 
 fn f32_buf<'a>(ctx: &'a DeviceContext, floats: u64) -> Result<DeviceBuffer<'a>> {
@@ -193,6 +248,33 @@ impl<'a, 'm> Session<'a, 'm> {
             h: f32_buf(ctx, t * c.dim as u64)?,
             logits: f32_buf(ctx, c.vocab as u64 * cfg.n_seq as u64)?,
         };
+        // M13 expert maps (one aligned row per layer) and routed-id logging.
+        let align = ctx.properties.limits.min_storage_buffer_offset_alignment.max(4);
+        let emap_stride = (c.n_expert.max(1) as u64 * 4).next_multiple_of(align);
+        let res: Vec<Option<LayerRes>> = model
+            .layers
+            .iter()
+            .map(|l| {
+                l.cold.as_ref().map(|cl| LayerRes {
+                    map: cl.init_map.clone(),
+                    pool_owner: (0..cl.pool).collect(),
+                    // Host entries 0 .. cold hold the cold experts; the rest are spares.
+                    free: (c.n_expert - cl.pool..cl.entries).collect(),
+                    score: vec![0.0; c.n_expert as usize],
+                })
+            })
+            .collect();
+        let (emap, route_ids) = if res.iter().any(Option::is_some) {
+            let mut m = HostBuffer::zeroed(ctx, emap_stride * c.n_layer as u64)?;
+            for (li, r) in res.iter().enumerate() {
+                if let Some(r) = r {
+                    m.bytes_mut()[li * emap_stride as usize..][..r.map.len() * 4].copy_from_slice(bytemuck::cast_slice(&r.map));
+                }
+            }
+            (Some(m), Some(HostBuffer::readback(ctx, c.n_layer as u64 * t * c.n_expert_used as u64 * 4)?))
+        } else {
+            (None, None)
+        };
         let g = Graph {
             model,
             ops,
@@ -206,6 +288,9 @@ impl<'a, 'm> Session<'a, 'm> {
             logits_host: HostBuffer::readback(ctx, c.vocab as u64 * 4 * cfg.n_seq as u64)?,
             next: HostBuffer::readback(ctx, 16.max(4 * cfg.n_seq as u64))?,
             capture: None,
+            emap,
+            emap_stride,
+            route_ids,
             cfg,
         };
         Ok(Self {
@@ -218,6 +303,8 @@ impl<'a, 'm> Session<'a, 'm> {
             dec_ready: false,
             copyq: CopyQueue::new(ctx)?,
             csem: Timeline::new(ctx)?,
+            res,
+            res_stats: ResidencyStats::default(),
             pos: 0,
             seq_pos: vec![0; n_seq],
             last_gpu_ns: None,
@@ -301,6 +388,11 @@ impl<'a, 'm> Session<'a, 'm> {
             gpu_ns += self.run_chunk(&rows, vec![chunk.len() as u32 - 1], true)?;
         }
         self.last_gpu_ns = Some(gpu_ns);
+        if tokens.len() as u32 >= copy_min_tokens() {
+            self.settle(SETTLE_ROUNDS)?;
+        } else {
+            self.rebalance(promote_per_call())?;
+        }
         let t = Instant::now();
         let vocab = self.g.model.cfg.vocab as usize;
         let out = self.g.logits_host.as_slice::<f32>()[..vocab].to_vec();
@@ -348,6 +440,7 @@ impl<'a, 'm> Session<'a, 'm> {
         }
         flush(self, &mut rows, &mut outs)?;
         self.last_gpu_ns = Some(gpu_ns);
+        self.settle(SETTLE_ROUNDS)?;
         Ok(next)
     }
 
@@ -361,7 +454,9 @@ impl<'a, 'm> Session<'a, 'm> {
         }
         let gpu = self.run_chunk(rows, (0..rows.len() as u32).collect(), false)?;
         self.last_gpu_ns = Some(gpu);
-        Ok(self.g.next.as_slice::<u32>()[..rows.len()].to_vec())
+        let next = self.g.next.as_slice::<u32>()[..rows.len()].to_vec();
+        self.rebalance(promote_per_call())?;
+        Ok(next)
     }
 
     /// Record, submit and wait for one chunk of `rows` = (sequence, token); `out_rows` are
@@ -373,7 +468,7 @@ impl<'a, 'm> Session<'a, 'm> {
         self.rec.begin()?;
         // M12: streamed expert layers copy on the transfer queue, overlapped with compute.
         let mut stream = match self.copyq.as_mut() {
-            Some(q) if !self.g.model.plan.streamed.is_empty() => {
+            Some(q) if self.g.model.plan.cold > 0 => {
                 q.begin()?;
                 Some(StreamJobs { copy_sem: q.timeline.sem, pbase: q.timeline.value, csem: self.csem.sem, cbase: self.csem.value, jobs: Vec::new() })
             }
@@ -391,6 +486,7 @@ impl<'a, 'm> Session<'a, 'm> {
         }
         let t1 = Instant::now();
         let ns = self.rec.submit_wait()?.unwrap_or(0.0);
+        self.observe(rows.len());
         self.last_host_ms.0 += (t1 - t0).as_secs_f64() * 1e3;
         self.last_host_ms.1 += t1.elapsed().as_secs_f64() * 1e3;
         if let Some(cap) = self.g.capture.as_mut() {
@@ -401,6 +497,121 @@ impl<'a, 'm> Session<'a, 'm> {
         }
         self.pos = self.seq_pos[0];
         Ok(ns)
+    }
+
+    /// M13: fold the routed expert ids of the last call (`t` rows) into the decayed scores.
+    fn observe(&mut self, t: usize) {
+        let Some(log) = &self.g.route_ids else { return };
+        let k = self.g.model.cfg.n_expert_used as usize;
+        let stride = self.g.cfg.max_batch as usize * k;
+        let ids = log.as_slice::<u32>();
+        for (li, r) in self.res.iter_mut().enumerate() {
+            let Some(r) = r else { continue };
+            r.score.iter_mut().for_each(|s| *s *= SCORE_DECAY);
+            for &e in &ids[li * stride..][..t * k] {
+                if let Some(s) = r.score.get_mut(e as usize) {
+                    *s += 1.0;
+                }
+            }
+        }
+    }
+
+    /// M13: swap up to `budget` cold experts whose scores beat the weakest pool experts of
+    /// their layer (by more than SWAP_MARGIN) into the pool. Each swap moves the demoted
+    /// expert to a free host entry (D2H), then the promoted one into its pool entry (H2D),
+    /// and updates the maps. Synchronous: runs between forward calls. Returns swaps done.
+    fn rebalance(&mut self, budget: usize) -> Result<usize> {
+        if budget == 0 || self.g.emap.is_none() {
+            return Ok(0);
+        }
+        // Candidate pairs (gain, layer, cold expert, pool victim), best per layer first.
+        let mut cand: Vec<(f32, usize, u32, u32)> = Vec::new();
+        for (li, r) in self.res.iter().enumerate() {
+            let Some(r) = r else { continue };
+            let mut cold: Vec<u32> = (0..r.map.len() as u32).filter(|&e| r.map[e as usize] & EMAP_COLD != 0).collect();
+            cold.sort_by(|&a, &b| r.score[b as usize].total_cmp(&r.score[a as usize]));
+            let mut hot = r.pool_owner.clone();
+            hot.sort_by(|&a, &b| r.score[a as usize].total_cmp(&r.score[b as usize]));
+            for (&e, &v) in cold.iter().zip(&hot).take(r.free.len()) {
+                let gain = r.score[e as usize] - r.score[v as usize];
+                if gain <= SWAP_MARGIN {
+                    break;
+                }
+                cand.push((gain, li, e, v));
+            }
+        }
+        if cand.is_empty() {
+            return Ok(0);
+        }
+        cand.sort_by(|a, b| b.0.total_cmp(&a.0));
+        cand.truncate(budget);
+        let t0 = Instant::now();
+        let m = self.g.model;
+        let (mut d2h, mut h2d) = (Vec::new(), Vec::new());
+        let mut bytes = 0u64;
+        for &(_, li, e, v) in &cand {
+            let (l, r) = (&m.layers[li], self.res[li].as_mut().expect("resident state"));
+            let cl = l.cold.as_ref().expect("cold layer");
+            let pool = l.expert_weights();
+            let p = r.map[v as usize]; // victim's pool index
+            let h = r.map[e as usize] & !EMAP_COLD; // promoted expert's host entry
+            let spare = r.free.pop().expect("free host entry");
+            for (i, w) in pool.iter().enumerate() {
+                let st = cl.strides[i];
+                let pr = w.range();
+                let pool_at = BufferRange { offset: pr.offset + p as u64 * st, range: st, ..pr };
+                d2h.push((pool_at, cl.host[i].slice(spare as u64 * st, st), st));
+                h2d.push((cl.host[i].slice(h as u64 * st, st), pool_at, st));
+                bytes += 2 * st;
+            }
+            r.map[v as usize] = EMAP_COLD | spare;
+            r.map[e as usize] = p;
+            r.pool_owner[p as usize] = e;
+            r.free.insert(0, h); // reused after this round's spares
+        }
+        // D2H of every victim, then H2D of every promoted expert.
+        match self.copyq.as_mut() {
+            Some(q) => {
+                q.begin()?;
+                let v1 = q.submit(&d2h, None)?;
+                let v2 = q.submit(&h2d, Some((q.timeline.sem, v1)))?;
+                q.timeline.wait(v2)?;
+            }
+            None => {
+                self.rec.begin()?;
+                for &(s, d, n) in &d2h {
+                    self.rec.copy(s, d, n);
+                }
+                self.rec.barrier();
+                for &(s, d, n) in &h2d {
+                    self.rec.copy(s, d, n);
+                }
+                self.rec.submit_wait()?;
+            }
+        }
+        let emap = self.g.emap.as_mut().expect("expert maps");
+        for &(_, li, ..) in &cand {
+            let r = self.res[li].as_ref().expect("resident state");
+            emap.bytes_mut()[li * self.g.emap_stride as usize..][..r.map.len() * 4].copy_from_slice(bytemuck::cast_slice(&r.map));
+        }
+        self.res_stats.swaps += cand.len() as u64;
+        self.res_stats.swap_bytes += bytes;
+        self.res_stats.swap_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(cand.len())
+    }
+
+    /// Rebalance until the pools stop changing (at most `rounds` rounds of the full per-layer
+    /// spare budget): after a prefill, whose routing is a good predictor of the decode's.
+    fn settle(&mut self, rounds: usize) -> Result<()> {
+        if promote_per_call() == 0 {
+            return Ok(());
+        }
+        for _ in 0..rounds {
+            if self.rebalance(usize::MAX)? == 0 {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Positions, KV bases and per-sequence runs for `rows`; writes the input buffers.
@@ -454,6 +665,8 @@ impl<'a, 'm> Session<'a, 'm> {
         self.pos = self.seq_pos[0];
         let next = self.g.next.as_slice::<u32>()[0];
         self.last_host_ms = ((t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3);
+        self.observe(1);
+        self.rebalance(promote_per_call())?;
         Ok(next)
     }
 
@@ -543,7 +756,8 @@ impl<'a> Graph<'a, '_> {
             }
         };
         // Expert weights over `cols` slots: GEMV with per-column expert ids, or grouped GEMM
-        // over the tiles of the slots listed per expert.
+        // over the tiles of the slots listed per expert. With an expert map (M13), only the
+        // experts of that residency pass.
         let moe_lin = |rec: &mut Recorder,
                        ar: &mut DescriptorArena,
                        w: W,
@@ -553,23 +767,25 @@ impl<'a> Graph<'a, '_> {
                        ids: BufferRange,
                        grp: BufferRange,
                        cols: u32,
-                       x_div: u32| {
+                       x_div: u32,
+                       emap: Option<EMap>| {
             if gemm {
-                ops.gemm_q(rec, ar, w.q, w.range(), src, dst, Some((grp, c.n_expert)), cols, w.n, w.k, x_div, false)
+                ops.gemm_q_mapped(rec, ar, w.q, w.range(), src, dst, Some((grp, c.n_expert)), emap, cols, w.n, w.k, x_div, false)
             } else {
-                ops.gemv_ex(rec, ar, w.q, w.range(), src, xin, dst, Some(ids), w.n, w.k, cols, x_div, false)
+                ops.gemv_mapped(rec, ar, w.q, w.range(), src, xin, dst, Some(ids), emap, w.n, w.k, cols, x_div, false)
             }
         };
 
         ops.get_rows(rec, ar, m.token_embd.q, m.token_embd.range(), tok, x, c.dim, t)?;
         rec.barrier();
 
-        // FFN gate/up. Returns the down projection's input and transform: the fused gate|up
-        // output with SwiGLU applied inside the down GEMV, or SwiGLU activations computed
-        // here (GEMM path, or separate gate/up weights).
+        // FFN gate/up over one or two residency passes (same gate/up layout in each).
+        // Returns the down projection's input and transform: the fused gate|up output with
+        // SwiGLU applied inside the down GEMV, or SwiGLU activations computed here (GEMM
+        // path, or separate gate/up weights).
         let ffn_in = |rec: &mut Recorder,
                       ar: &mut DescriptorArena,
-                      gu: GU,
+                      passes: &[Pass],
                       src: BufferRange,
                       xin: XIn,
                       cols: u32,
@@ -579,14 +795,17 @@ impl<'a> Graph<'a, '_> {
          -> Result<(BufferRange, XIn)> {
             let width = cols as u64 * ffn_w as u64 * f;
             let a = s.up.slice(0, width);
-            let proj = |rec: &mut Recorder, ar: &mut DescriptorArena, w: W, dst: BufferRange| match moe {
-                Some((ids, grp)) => moe_lin(rec, ar, w, src, xin, dst, ids, grp, cols, x_div),
+            let proj = |rec: &mut Recorder, ar: &mut DescriptorArena, w: W, dst: BufferRange, em: Option<EMap>| match moe {
+                Some((ids, grp)) => moe_lin(rec, ar, w, src, xin, dst, ids, grp, cols, x_div, em),
                 None => lin(rec, ar, w, src, xin, dst, false),
             };
-            let out = match gu {
-                GU::Fused(w) => {
+            let out = match passes[0].gu {
+                GU::Fused(_) => {
                     let y = s.gate.slice(0, 2 * width);
-                    proj(rec, ar, w, y)?;
+                    for p in passes {
+                        let GU::Fused(w) = p.gu else { anyhow::bail!("mixed gate/up layouts") };
+                        proj(rec, ar, w, y, p.emap)?;
+                    }
                     if gemm {
                         rec.barrier();
                         ops.swiglu_fused(rec, ar, y, a, ffn_w, cols)?;
@@ -595,10 +814,13 @@ impl<'a> Graph<'a, '_> {
                         (y, XIn::SwiGlu)
                     }
                 }
-                GU::Separate(gate, up) => {
+                GU::Separate(..) => {
                     let g = s.gate.slice(0, width);
-                    proj(rec, ar, gate, g)?;
-                    proj(rec, ar, up, a)?;
+                    for p in passes {
+                        let GU::Separate(gate, up) = p.gu else { anyhow::bail!("mixed gate/up layouts") };
+                        proj(rec, ar, gate, g, p.emap)?;
+                        proj(rec, ar, up, a, p.emap)?;
+                    }
                     rec.barrier();
                     ops.swiglu(rec, ar, g, a, a, cols * ffn_w)?;
                     (a, XIn::Plain)
@@ -608,6 +830,8 @@ impl<'a> Graph<'a, '_> {
             Ok(out)
         };
 
+        // Cold-expert slot copies recorded inline (no transfer queue), for slot alternation.
+        let mut inline_jobs = 0usize;
         for (li, l) in m.layers.iter().enumerate() {
             // --- attention ---
             let (src, xin) = norm_in(rec, ar, &l.attn_norm)?;
@@ -651,7 +875,8 @@ impl<'a> Graph<'a, '_> {
             let (src, xin) = norm_in(rec, ar, &l.ffn_norm)?;
             match &l.ffn {
                 Ffn::Dense { gate_up, down } => {
-                    let (dx, dxin) = ffn_in(rec, ar, GU::of(gate_up), src, xin, t, c.ffn, None, 1)?;
+                    let p = [Pass { gu: GU::of(gate_up), down: W::of(down), emap: None }];
+                    let (dx, dxin) = ffn_in(rec, ar, &p, src, xin, t, c.ffn, None, 1)?;
                     lin(rec, ar, W::of(down), dx, dxin, x, true)?;
                 }
                 Ffn::Moe { router, gate_up, down } => {
@@ -661,33 +886,39 @@ impl<'a> Graph<'a, '_> {
                     let ids = s.expert_ids.slice(0, slots as u64 * 4);
                     let wts = s.expert_w.slice(0, slots as u64 * 4);
                     let grp = s.groups.slice(0, moe_group_words(slots, c.n_expert) * 4);
-                    // M11: a streamed expert layer is either read in place from pinned host
-                    // memory (few tokens touch few experts: only those cross PCIe) or copied
-                    // into a VRAM slot first (prefill / batches touch most experts). The copy
-                    // completes at the barrier after the router.
+                    // M13: a partially resident layer runs each expert projection twice: the
+                    // hot pass over its VRAM pool, the cold pass over its host entries, read in
+                    // place from pinned memory (short chunks touch few cold experts: only those
+                    // cross PCIe) or copied into a VRAM slot first (long chunks touch most of
+                    // them). The copy completes at the barrier after the router.
                     let mut copies: Vec<(BufferRange, BufferRange, u64)> = Vec::new();
-                    let (gu, dn) = if l.streamed() && slots as u64 * 2 >= c.n_expert as u64 {
-                        let si = m.plan.streamed.iter().position(|&s| s as usize == li).expect("streamed layer in plan");
-                        let slot = &m.slots[si % m.slots.len()];
-                        let ws = l.expert_weights();
-                        let (offs, _) = slot_offsets(&ws.iter().map(|w| w.bytes).collect::<Vec<_>>(), m.slot_align);
-                        let hs: Vec<W> = ws
-                            .iter()
-                            .zip(&offs)
-                            .map(|(w, &o)| {
-                                let dst = slot.slice(o, w.bytes);
-                                copies.push((w.range(), dst, w.bytes));
-                                W { q: w.q, r: dst, n: w.n, k: w.k }
-                            })
-                            .collect();
-                        let gu = match gate_up {
-                            GateUp::Fused(_) => GU::Fused(hs[0]),
-                            GateUp::Separate { .. } => GU::Separate(hs[0], hs[1]),
+                    let mut passes = vec![Pass { gu: GU::of(gate_up), down: W::of(down), emap: None }];
+                    if let (Some(cl), Some(emap)) = (&l.cold, &self.emap) {
+                        let map = emap.slice(li as u64 * self.emap_stride, c.n_expert as u64 * 4);
+                        passes[0].emap = Some(EMap { map, pass: EPass::Hot });
+                        let lens: Vec<u64> = cl.strides.iter().map(|s| s * cl.entries as u64).collect();
+                        let pool = l.expert_weights();
+                        let ws: Vec<W> = if t >= copy_min_tokens() {
+                            let job = stream.as_deref().map_or(inline_jobs, |st| st.jobs.len());
+                            inline_jobs += 1;
+                            let slot = &m.slots[job % m.slots.len()];
+                            let (offs, _) = slot_offsets(&lens, m.slot_align);
+                            (0..pool.len())
+                                .map(|i| {
+                                    let dst = slot.slice(offs[i], lens[i]);
+                                    copies.push((cl.host[i].whole(), dst, lens[i]));
+                                    W { q: pool[i].q, r: dst, n: pool[i].n, k: pool[i].k }
+                                })
+                                .collect()
+                        } else {
+                            (0..pool.len()).map(|i| W { q: pool[i].q, r: cl.host[i].slice(0, lens[i]), n: pool[i].n, k: pool[i].k }).collect()
                         };
-                        (gu, hs[hs.len() - 1])
-                    } else {
-                        (GU::of(gate_up), W::of(down))
-                    };
+                        let gu = match gate_up {
+                            GateUp::Fused(_) => GU::Fused(ws[0]),
+                            GateUp::Separate { .. } => GU::Separate(ws[0], ws[1]),
+                        };
+                        passes.push(Pass { gu, down: ws[ws.len() - 1], emap: Some(EMap { map, pass: EPass::Cold }) });
+                    }
                     // Router: 128 rows is too few GEMM tiles to fill the GPU, and its weights
                     // (1 MB) stay in L2, so it is a batched GEMV on both paths.
                     let r = router;
@@ -702,6 +933,10 @@ impl<'a> Graph<'a, '_> {
                     if let Some(cap) = cap {
                         let len = slots as u64 * 4;
                         rec.copy(ids, cap.ids.slice(li as u64 * mb * k as u64 * 4, len), len);
+                    }
+                    if let (Some(log), true) = (&self.route_ids, l.cold.is_some()) {
+                        let len = slots as u64 * 4;
+                        rec.copy(ids, log.slice(li as u64 * mb * k as u64 * 4, len), len);
                     }
                     if !copies.is_empty() {
                         match stream.as_deref_mut() {
@@ -721,9 +956,11 @@ impl<'a> Graph<'a, '_> {
                             }
                         }
                     }
-                    let (dx, dxin) = ffn_in(rec, ar, gu, src, xin, slots, c.expert_ffn, Some((ids, grp)), k)?;
+                    let (dx, dxin) = ffn_in(rec, ar, &passes, src, xin, slots, c.expert_ffn, Some((ids, grp)), k)?;
                     let y = s.expert_out.slice(0, slots as u64 * c.dim as u64 * f);
-                    moe_lin(rec, ar, dn, dx, dxin, y, ids, grp, slots, 1)?;
+                    for p in &passes {
+                        moe_lin(rec, ar, p.down, dx, dxin, y, ids, grp, slots, 1, p.emap)?;
+                    }
                     rec.barrier();
                     ops.moe_combine(rec, ar, x, y, wts, t, c.dim, k)?;
                 }
@@ -797,6 +1034,15 @@ impl W {
     fn range(&self) -> BufferRange {
         self.r
     }
+}
+
+/// One residency pass of an FFN: its gate/up and down weights and (M13) the expert map
+/// pass selecting which experts it computes.
+#[derive(Clone, Copy)]
+struct Pass {
+    gu: GU,
+    down: W,
+    emap: Option<EMap>,
 }
 
 /// FFN gate/up as bound for one forward pass.

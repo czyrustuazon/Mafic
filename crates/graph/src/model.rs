@@ -5,6 +5,7 @@ use anyhow::{bail, ensure, Context, Result};
 use std::time::Instant;
 
 use vulkan_llm_gguf::{GgmlType, GgufFile, TensorInfo};
+use vulkan_llm_kernels::ops::EMAP_COLD;
 use vulkan_llm_kernels::quant::{QType, QK};
 use vulkan_llm_runtime::{fmt_bytes, AsRange, BufferRange, DeviceBuffer, DeviceContext, HostBuffer, MemClass, Submitter};
 
@@ -155,6 +156,22 @@ pub struct Layer<'a> {
     pub k_norm: Weight<'a>,
     pub ffn_norm: Weight<'a>,
     pub ffn: Ffn<'a>,
+    /// M13: this MoE layer's cold experts (None: all experts in VRAM).
+    pub cold: Option<ColdExperts<'a>>,
+}
+
+/// M13 per-expert residency of one MoE layer. The layer's expert weights ([`Ffn::Moe`]) are
+/// a VRAM **pool** of `pool` experts; the other experts live in pinned host memory, one
+/// buffer per expert tensor (slot order) with `entries` = cold + spare expert entries of
+/// `strides[i]` bytes each. Which expert sits where is the session's business (it swaps hot
+/// cold experts into the pool); `init_map` is the load-time placement as expert-map entries
+/// (pool index, or [`EMAP_COLD`] | host entry).
+pub struct ColdExperts<'a> {
+    pub host: Vec<HostBuffer<'a>>,
+    pub strides: Vec<u64>,
+    pub pool: u32,
+    pub entries: u32,
+    pub init_map: Vec<u32>,
 }
 
 pub struct Model<'a> {
@@ -164,9 +181,10 @@ pub struct Model<'a> {
     pub output_norm: Weight<'a>,
     pub output: Weight<'a>,
     pub weight_bytes: u64,
-    /// M11: which expert layers live in pinned host memory.
+    /// M13: how many experts per MoE layer live in pinned host memory.
     pub plan: ResidencyPlan,
-    /// VRAM slots streamed expert layers are copied into (empty when nothing streams).
+    /// VRAM slots a layer's cold experts are copied into for long chunks (prefill), so the
+    /// GEMM reads them from VRAM (empty when everything is resident).
     pub slots: Vec<DeviceBuffer<'a>>,
     /// Alignment of tensor offsets inside a slot ([`slot_offsets`]).
     pub slot_align: u64,
@@ -181,15 +199,19 @@ impl Layer<'_> {
         }
     }
 
-    /// Whether this layer's experts live in pinned host memory.
+    /// Whether some of this layer's experts live in pinned host memory.
     pub fn streamed(&self) -> bool {
-        self.expert_weights().first().is_some_and(|w| w.is_host())
+        self.cold.is_some()
     }
 }
 
-/// Streamed expert layers are copied into one of this many VRAM slots (two, so M12 can fill
-/// one while the other is in use).
+/// Cold experts are copied into one of this many VRAM slots for long chunks (two, so M12
+/// can fill one while the other is in use).
 pub const N_SLOTS: usize = 2;
+
+/// Spare host entries per partially resident layer: the most experts one rebalance round can
+/// swap into that layer's pool (the demoted experts go to spares first).
+pub const COLD_SPARES: u32 = 4;
 
 /// Byte offset of each tensor inside a slot, aligned for binding as a storage buffer.
 pub fn slot_offsets(sizes: &[u64], align: u64) -> (Vec<u64>, u64) {
@@ -202,56 +224,75 @@ pub fn slot_offsets(sizes: &[u64], align: u64) -> (Vec<u64>, u64) {
     (offs, at)
 }
 
-/// M11 residency decision: which MoE expert layers stay in pinned host memory so that the
-/// model plus `reserve` bytes (KV cache, scratch) fit the VRAM budget. Everything else is
-/// resident. Expert layers are the only candidates: they are ~94% of Qwen3-30B-A3B, and a
-/// batch-1 token only touches 8 of 128 experts, so streaming them costs the least.
+/// M13 residency decision: how many experts of **every** MoE layer live in pinned host memory
+/// so that the model plus `reserve` bytes (KV cache, scratch) fit the VRAM budget. Expert
+/// weights are the only candidates (~94% of Qwen3-30B-A3B). Experts, not whole layers, are
+/// the unit because routing is skewed: on real text the top quarter of a layer's experts take
+/// ~70–80% of its selections, so a VRAM pool of each layer's hot experts serves most tokens
+/// and only the rare cold ones cross PCIe (`vulkan-llm-route-stats`; the session keeps the
+/// pools hot by swapping). The cold count is the same for every layer.
 #[derive(Debug, Clone, Default)]
 pub struct ResidencyPlan {
-    /// Layer indices whose expert tensors stream, ascending.
-    pub streamed: Vec<u32>,
+    /// Cold experts per MoE layer (0: everything resident).
+    pub cold: u32,
+    /// Spare host entries per layer ([`COLD_SPARES`]).
+    pub spares: u32,
     pub resident_bytes: u64,
+    /// Pinned host bytes (cold experts + spares, all layers).
     pub streamed_bytes: u64,
-    /// Size of one VRAM slot (largest streamed layer, with alignment).
+    /// Size of one VRAM slot: one layer's host entries (all expert tensors, aligned).
     pub slot_bytes: u64,
 }
 
+/// One MoE layer's expert tensors in slot order (fused gate|up when the loader fuses them,
+/// else gate, up; then down): (tensor names, bytes of one expert).
+fn expert_tensors(g: &GgufFile, layer: u32, n_expert: u32, max_alloc: u64) -> Result<Vec<(Vec<String>, u64)>> {
+    let p = |s: &str| format!("blk.{layer}.{s}.weight");
+    let t = |name: &str| g.tensor(name).with_context(|| format!("missing tensor {name}"));
+    let (gate, up, down) = (t(&p("ffn_gate_exps"))?, t(&p("ffn_up_exps"))?, t(&p("ffn_down_exps"))?);
+    let per = |t: &TensorInfo| -> Result<u64> { Ok(t.bytes().context("tensor size")? / n_expert as u64) };
+    let mut v = Vec::new();
+    if gate_up_fusable(gate, up, max_alloc) {
+        v.push((vec![gate.name.clone(), up.name.clone()], per(gate)? + per(up)?));
+    } else {
+        v.push((vec![gate.name.clone()], per(gate)?));
+        v.push((vec![up.name.clone()], per(up)?));
+    }
+    v.push((vec![down.name.clone()], per(down)?));
+    Ok(v)
+}
+
+/// Gate and up are concatenated per expert when their types and shapes match.
+fn gate_up_fusable(gate: &TensorInfo, up: &TensorInfo, max_alloc: u64) -> bool {
+    let size = |t: &TensorInfo| t.bytes().unwrap_or(u64::MAX / 4);
+    gate.ggml_type == up.ggml_type && gate.dims == up.dims && size(gate) + size(up) <= max_alloc
+}
+
 impl ResidencyPlan {
-    pub fn compute(cfg: &ModelConfig, g: &GgufFile, free: u64, reserve: u64, align: u64) -> Result<Self> {
-        let size = |name: &str| g.tensor(name).and_then(TensorInfo::bytes).unwrap_or(0);
+    pub fn compute(cfg: &ModelConfig, g: &GgufFile, free: u64, reserve: u64, align: u64, max_alloc: u64) -> Result<Self> {
         let total: u64 = g.tensors.iter().filter_map(TensorInfo::bytes).sum();
         let need = total + reserve;
         if need <= free {
             return Ok(Self { resident_bytes: total, ..Default::default() });
         }
         ensure!(cfg.arch == Arch::Qwen3Moe, "weights ({}) + reserve ({}) exceed the VRAM budget ({} free) and only MoE expert layers can stream", fmt_bytes(total), fmt_bytes(reserve), fmt_bytes(free));
-        // Per-layer expert bytes and slot size.
-        let layers: Vec<(u32, u64, u64)> = (0..cfg.n_layer)
-            .map(|i| {
-                let p = |s: &str| format!("blk.{i}.{s}.weight");
-                let parts = [size(&p("ffn_gate_exps")), size(&p("ffn_up_exps")), size(&p("ffn_down_exps"))];
-                // The fused gate|up is one tensor in the slot.
-                let (_, slot) = slot_offsets(&[parts[0] + parts[1], parts[2]], align);
-                (i, parts.iter().sum::<u64>(), slot)
-            })
-            .collect();
-        // M12: spread the streamed layers evenly through the network, so each copy has the
-        // compute of the layers in between to hide behind (and two slots suffice). Use the
-        // smallest count that fits.
-        let n_layer = layers.len();
+        let strides: Vec<Vec<u64>> = (0..cfg.n_layer)
+            .map(|i| Ok(expert_tensors(g, i, cfg.n_expert, max_alloc)?.into_iter().map(|t| t.1).collect()))
+            .collect::<Result<_>>()?;
+        let per_expert: u64 = strides.iter().flatten().sum(); // one expert of every layer
+        let spares = COLD_SPARES;
         let mut last = 0;
-        for n in 1..=n_layer {
-            let pick: Vec<usize> = (0..n).map(|j| ((2 * j + 1) * n_layer) / (2 * n)).collect();
-            let freed: u64 = pick.iter().map(|&i| layers[i].1).sum();
-            let slot = pick.iter().map(|&i| layers[i].2).max().unwrap_or(0);
+        for cold in 1..cfg.n_expert {
+            let entries = (cold + spares) as u64;
+            let slot = strides.iter().map(|s| slot_offsets(&s.iter().map(|b| b * entries).collect::<Vec<_>>(), align).1).max().unwrap_or(0);
+            let freed = per_expert * cold as u64;
             last = need - freed + slot * N_SLOTS as u64;
             if last <= free {
-                let streamed = pick.iter().map(|&i| layers[i].0).collect();
-                return Ok(Self { streamed, resident_bytes: total - freed, streamed_bytes: freed, slot_bytes: slot });
+                return Ok(Self { cold, spares, resident_bytes: total - freed, streamed_bytes: per_expert * entries, slot_bytes: slot });
             }
         }
         bail!(
-            "even with every expert layer streamed, the rest of the model + slots + reserve ({}) exceeds the VRAM budget ({} free)",
+            "even with all but one expert per layer in host memory, the rest of the model + slots + reserve ({}) exceeds the VRAM budget ({} free)",
             fmt_bytes(last),
             fmt_bytes(free)
         )
@@ -333,7 +374,7 @@ impl<'a> Loader<'a, '_> {
         let tg = self.g.tensor(gate).with_context(|| format!("missing tensor {gate}"))?.clone();
         let tu = self.g.tensor(up).with_context(|| format!("missing tensor {up}"))?.clone();
         let (lg, lu) = (tg.bytes().context("tensor size")?, tu.bytes().context("tensor size")?);
-        if tg.ggml_type != tu.ggml_type || tg.dims != tu.dims || lg + lu > self.max_alloc {
+        if !gate_up_fusable(&tg, &tu, self.max_alloc) {
             return Ok(GateUp::Separate { gate: self.load_to(gate, host)?, up: self.load_to(up, host)? });
         }
         let q = qtype(&tg)?;
@@ -350,6 +391,45 @@ impl<'a> Loader<'a, '_> {
         self.bytes += lg + lu;
         Ok(GateUp::Fused(Weight { q, buf, k, n: 2 * n, experts, bytes: lg + lu }))
     }
+
+    /// M13: a partially resident MoE layer. Experts `0 .. E - cold` go to the VRAM pool (one
+    /// CONCURRENT buffer per expert tensor, so the transfer queue can swap entries), the last
+    /// `cold` to pinned host memory, which also gets `spares` free entries.
+    fn load_moe_split(&mut self, layer: u32, n_expert: u32, cold: u32, spares: u32) -> Result<(GateUp<'a>, Weight<'a>, ColdExperts<'a>)> {
+        let pool = n_expert - cold;
+        let entries = cold + spares;
+        let tensors = expert_tensors(self.g, layer, n_expert, self.max_alloc)?;
+        let (mut weights, mut host, mut strides) = (Vec::new(), Vec::new(), Vec::new());
+        for (names, stride) in &tensors {
+            let infos: Vec<TensorInfo> = names.iter().map(|n| self.g.tensor(n).cloned().with_context(|| format!("missing tensor {n}"))).collect::<Result<_>>()?;
+            let t0 = &infos[0];
+            ensure!(stride % 4 == 0, "{}: expert stride {stride} not 4-byte aligned", t0.name);
+            let mut pbuf = WeightBuf::Device(DeviceBuffer::new_shared(self.ctx, stride * pool as u64, MemClass::Weights).with_context(|| format!("pool {}", t0.name))?);
+            let mut hbuf = WeightBuf::Host(HostBuffer::pinned(self.ctx, stride * entries as u64).with_context(|| format!("pin {}", t0.name))?);
+            let per = stride / infos.len() as u64; // fused: gate | up halves
+            for e in 0..n_expert {
+                let (buf, idx) = if e < pool { (&mut pbuf, e) } else { (&mut hbuf, e - pool) };
+                for (i, t) in infos.iter().enumerate() {
+                    self.fill(buf, t, e as u64 * per, idx as u64 * stride + i as u64 * per, per)?;
+                }
+            }
+            self.bytes += stride * n_expert as u64;
+            let n = t0.dims.get(1).copied().unwrap_or(1) as u32 * infos.len() as u32;
+            weights.push(Weight { q: qtype(t0)?, buf: pbuf, k: t0.dims[0] as u32, n, experts: pool, bytes: stride * pool as u64 });
+            let WeightBuf::Host(h) = hbuf else { unreachable!() };
+            host.push(h);
+            strides.push(*stride);
+        }
+        let down = weights.pop().context("no down tensor")?;
+        let gate_up = if weights.len() == 1 {
+            GateUp::Fused(weights.pop().unwrap())
+        } else {
+            let up = weights.pop().unwrap();
+            GateUp::Separate { gate: weights.pop().unwrap(), up }
+        };
+        let init_map = (0..n_expert).map(|e| if e < pool { e } else { EMAP_COLD | (e - pool) }).collect();
+        Ok((gate_up, down, ColdExperts { host, strides, pool, entries, init_map }))
+    }
 }
 
 impl<'a> Model<'a> {
@@ -360,12 +440,14 @@ impl<'a> Model<'a> {
         let cfg = ModelConfig::from_gguf(g)?;
         let free = ctx.memory.budget().saturating_sub(ctx.memory.used());
         let align = ctx.properties.limits.min_storage_buffer_offset_alignment.max(256);
-        let plan = ResidencyPlan::compute(&cfg, g, free, reserve, align)?;
-        if !plan.streamed.is_empty() {
+        let max_alloc = ctx.max_memory_allocation_size();
+        let plan = ResidencyPlan::compute(&cfg, g, free, reserve, align, max_alloc)?;
+        if plan.cold > 0 {
             log::info!(
-                "residency: {} of {} expert layers stream from pinned host memory ({} host, {} resident, {} × {} slots)",
-                plan.streamed.len(),
-                cfg.n_layer,
+                "residency: {} of {} experts per layer in pinned host memory (+{} spares; {} host, {} resident, {} × {} slots)",
+                plan.cold,
+                cfg.n_expert,
+                plan.spares,
                 fmt_bytes(plan.streamed_bytes),
                 fmt_bytes(plan.resident_bytes),
                 N_SLOTS,
@@ -373,10 +455,10 @@ impl<'a> Model<'a> {
             );
         }
         let sub = Submitter::new(ctx)?;
-        let mut l = Loader { ctx, sub: &sub, g, bytes: 0, max_alloc: ctx.max_memory_allocation_size() };
+        let mut l = Loader { ctx, sub: &sub, g, bytes: 0, max_alloc };
         let t0 = Instant::now();
         let mut slots = Vec::new();
-        for _ in 0..if plan.streamed.is_empty() { 0 } else { N_SLOTS } {
+        for _ in 0..if plan.cold == 0 { 0 } else { N_SLOTS } {
             slots.push(DeviceBuffer::new_shared(ctx, plan.slot_bytes, MemClass::Staging).context("expert slot")?);
         }
         let token_embd = l.load("token_embd.weight")?;
@@ -386,16 +468,22 @@ impl<'a> Model<'a> {
         let mut layers = Vec::with_capacity(cfg.n_layer as usize);
         for i in 0..cfg.n_layer {
             let p = |s: &str| format!("blk.{i}.{s}.weight");
-            let host = plan.streamed.contains(&i);
+            let mut cold = None;
             let ffn = match cfg.arch {
                 Arch::Qwen3 => Ffn::Dense {
                     gate_up: l.load_gate_up(&p("ffn_gate"), &p("ffn_up"), false)?,
                     down: l.load(&p("ffn_down"))?,
                 },
+                Arch::Qwen3Moe if plan.cold > 0 => {
+                    let router = l.load(&p("ffn_gate_inp"))?;
+                    let (gate_up, down, c) = l.load_moe_split(i, cfg.n_expert, plan.cold, plan.spares)?;
+                    cold = Some(c);
+                    Ffn::Moe { router, gate_up, down }
+                }
                 Arch::Qwen3Moe => Ffn::Moe {
                     router: l.load(&p("ffn_gate_inp"))?,
-                    gate_up: l.load_gate_up(&p("ffn_gate_exps"), &p("ffn_up_exps"), host)?,
-                    down: l.load_to(&p("ffn_down_exps"), host)?,
+                    gate_up: l.load_gate_up(&p("ffn_gate_exps"), &p("ffn_up_exps"), false)?,
+                    down: l.load(&p("ffn_down_exps"))?,
                 },
             };
             layers.push(Layer {
@@ -408,6 +496,7 @@ impl<'a> Model<'a> {
                 k_norm: l.load(&p("attn_k_norm"))?,
                 ffn_norm: l.load(&p("ffn_norm"))?,
                 ffn,
+                cold,
             });
             log::debug!("loaded layer {i}");
         }

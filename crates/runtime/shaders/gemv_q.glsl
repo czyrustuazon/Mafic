@@ -23,6 +23,7 @@ layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 layout(set = 0, binding = 2) buffer Y { float y[]; };
 layout(set = 0, binding = 3) readonly buffer Ids { uint ids[]; };
 layout(set = 0, binding = 4) readonly buffer G { float g[]; }; // XIN_RMSNORM weight [k]
+layout(set = 0, binding = 5) readonly buffer Map { uint emap[]; }; // emap.glsl
 
 layout(push_constant) uniform Push {
     uint n;
@@ -32,10 +33,12 @@ layout(push_constant) uniform Push {
     uint accumulate; // y += W·x instead of y = W·x (fused residual add)
     uint xmode;      // XIN_* (gemv_xin.glsl)
     float eps;       // XIN_RMSNORM
+    uint use_map;    // emap.glsl pass (with use_ids)
 };
 
 #include "quant.glsl"
 #include "gemv_xin.glsl"
+#include "emap.glsl"
 
 // x staged through shared memory in chunks of XCHUNK values: each x value is loaded (and
 // transformed) once per workgroup instead of once per subgroup.
@@ -46,7 +49,10 @@ shared float red[32];
 void main() {
     const uint c = gl_WorkGroupID.y;
     const uint nb = k / QK;
-    const uint expert = use_ids != 0u ? ids[c] : 0u;
+    uint expert = 0u;
+    if (use_ids != 0u && !emap_lookup(ids[c], expert)) {
+        return; // the other residency pass owns this column (uniform)
+    }
     // XIN_SWIGLU reads [gate | up] rows of 2k floats.
     const uint xbase = (c / x_div) * (xmode == XIN_SWIGLU ? 2u * k : k);
     const uint row0 = (gl_WorkGroupID.x * (WG_SIZE / 32u) + gl_SubgroupID) * ROWS;

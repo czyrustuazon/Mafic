@@ -75,14 +75,14 @@ impl<'a> QGemvProblem<'a> {
             "{groups} workgroups exceed the device limit"
         );
         sub.upload(&self.y, bytemuck::cast_slice(&vec![f32::NAN; self.n as usize]))?;
-        let push: Vec<u8> = [self.n, self.k, 1, 0, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let push: Vec<u8> = [self.n, self.k, 1, 0, 0, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
         let mut rec = Recorder::new(ctx)?;
         let mut arena = DescriptorArena::new(ctx);
         let mut times = Vec::with_capacity(timing.runs);
         for i in 0..timing.warmup + timing.runs {
             arena.reset()?;
             let w = &self.weights[i % self.weights.len()];
-            let set = arena.bind(&pipe, &[w.whole(), self.x.whole(), self.y.whole(), w.whole(), w.whole()])?;
+            let set = arena.bind(&pipe, &[w.whole(), self.x.whole(), self.y.whole(), w.whole(), w.whole(), w.whole()])?;
             rec.begin()?;
             rec.dispatch(&pipe, set, [groups, 1, 1], &push)?;
             let t = rec.submit_wait()?.context("no GPU timestamps")?;

@@ -1,9 +1,9 @@
 # Handoff — next session
 
 **Date scaffolded:** 2026-11-20  
-**Milestone status (2026-11-28):** **M0–M9 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** **M9 parity vs llama.cpp passes on both models.** Speed work done (decode 0.85× llama.cpp Vulkan). **M10 VRAM budget, M11 residency and M12 copy/compute overlap done** (30B under a 16 GB cap: prefill 2984 tok/s). Multi-sequence batched decode done. Next: M13 levers (selective expert copies, f16 KV), then the M13 benchmark.
+**Milestone status (2026-11-28):** **M0–M9 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** **M9 parity vs llama.cpp passes on both models.** Speed work done (decode 0.85× llama.cpp Vulkan). **M10 VRAM budget, M11 residency and M12 copy/compute overlap done** (30B under a 16 GB cap: prefill 2984 tok/s). Multi-sequence batched decode done. **M13 per-expert residency done (2026-11-29):** at 16 GB, B=32 decode 512 tok/s (1.45× llama.cpp CUDA's best batched decode at the cap), B=1 142 (CUDA 109), prefill 2650–3028. Next: llama.cpp sweep at the cap to close M13, then f16 KV and async swaps.
 
-## ▶ Resume here (2026-11-28, after M12 + multi-sequence decode)
+## ▶ Resume here (2026-11-29, after M13 per-expert residency; jump to "M13 per-expert residency" below)
 
 **What runs now:**
 
@@ -78,12 +78,21 @@ cargo test --release --workspace                                 # all CPU-refer
   - **Cap decode is copy-bound.** With 32 × 257-token KV, 12 expert layers stream. Each step copies them all (~4.5 GB, ~190 ms) regardless of B, so TG ≈ B / 0.19 s. We tie CUDA at B=32 and beat Vulkan 1.7×. We lose at B=8–16, which touch only ~40–60% of each layer's experts.
   - **Full-VRAM batched decode** lacks a multi-column GEMV (llama.cpp's mmvq reads weights once for up to 8 columns).
 
-**Next: M13 levers, then the benchmark.**
-1. Copy only the experts a step routes to. The router ids are on the GPU, so either a host sync per streamed layer (then copy-engine regions) or a speculative prefetch of the previous step's set.
-2. f16 KV cache: halves 0.97 GiB, about 2 fewer streamed layers.
-3. Report larger B (64–128); streaming throughput scales with B while llama.cpp's CPU experts collapse.
-4. Multi-column GEMV for decode batches.
-5. Then sweep llama.cpp's best settings at the cap (`-ncmoe`, threads, `-ub`) and write M13.
+(Superseded by per-expert residency below; the whole-layer streaming it describes is gone.)
+
+**M13 per-expert residency (done 2026-11-29).** Replaces M11's whole-layer streaming.
+- **Why.** `vulkan-llm-route-stats` (new) shows routing is skewed: on real text a layer's top 25% of experts take 70–76% of selections. Calibrating on docs and decoding code at B=16/32, whole-layer streaming touched 673/864 cold experts per step; an adaptive per-expert pool touches 69–182 (RESULTS row).
+- **Plan.** `ResidencyPlan` now picks one cold count C for every MoE layer (30B at 16 GB: C = 18–39 of 128, depending on the KV size). Each layer's experts split into a VRAM **pool** (one CONCURRENT buffer per expert tensor) and pinned host entries (C cold + `COLD_SPARES` = 4 free). `Layer.cold: Option<ColdExperts>` holds the host buffers, per-expert strides and the load-time map. Two VRAM slots of one layer's host entries (~73–125 MiB) replace the 2 × 373 MiB layer slots.
+- **Kernels.** `emap.glsl`: `gemv_q*` (binding 5) and `gemm_q*`/`gemm_qcm*` grouped (binding 4) take a per-layer expert map (entry = index in the bound weights, bit 31 = cold) and a `use_map` pass push constant. Each MoE projection runs a **hot pass** (bound to the pool) and a **cold pass** (bound to the host buffers, read in place, or to the slot they were copied into). Workgroups of the other pass exit, so there are no divergent two-buffer loads. Host API: `Ops::gemv_mapped` / `gemm_q_mapped` with `EMap { map, pass }`; the old functions are unchanged. Test: `moe_expert_map_two_passes` (hot + cold == unmapped, bit-exact, GEMV + both GEMM paths).
+- **Session.** Chunks of ≥ 256 tokens (`COPY_MIN_TOKENS`, env `VULKAN_LLM_COPY_MIN`) copy each partial layer's host entries into a slot on the transfer queue (M12 split/timeline machinery, now one job per MoE layer). Shorter chunks (all decode up to B=64+) read cold experts in place. Routed ids are logged per call into `route_ids`. `observe` decays the per-expert scores ×0.9 per call and adds the selections. `rebalance` swaps up to 64 experts per call (env `VULKAN_LLM_PROMOTE`, 0 = off; per layer ≤ its free entries) whose score beats the weakest pool expert by > 1: D2H victim → spare, then H2D promoted → pool on the copy queue, then the maps are rewritten. `settle` repeats rounds after each prefill (the prompt's routing seeds the pools). Stats: `Session.res_stats`, shown as the `swaps` column of `vulkan-llm-batched`.
+- **Correctness.** Parity 3/3 at 16 GB. `--no-coopmat --cpu` is exact under the cap (7968/7968 expert sets, logits ≤ 1e-4). Batched `--verify` at B=4/16/32 matches running alone, validation-clean. `cargo test` is green. gemv_q was re-tuned (the shader hash changed).
+- **Speed at 16 GB** (npp 128 / ntg 128, max B=32): TG **142 / 263 / 309 / 512** at B=1/8/16/32 (was 28/43/84/170; llama.cpp CUDA 109/289/353/171). TG at B=64 (64-sequence config) is **618**. Prefill: batched ~2650, single 491-token prompt 3028 (M12 2984). **B=32 TG is 1.45× llama.cpp CUDA's best batched decode at the cap and prefill is 1.6–1.8× CUDA, so both M13 targets are met pending the llama.cpp sweep.** We still lose at B=8–16 (0.88–0.91× CUDA).
+
+**Next: close M13.**
+1. **Sweep llama.cpp at the cap** (CUDA + Vulkan): `llama-batched-bench -ngl 99 -ncmoe 9..12 -npl 1,8,16,32,64`, and `-ub`/threads. Write the M13 headline row in RESULTS. The current baseline is `-ncmoe 10` only, with no B=64 point.
+2. f16 KV cache: halves KV (1.5 GiB at 32 × 257, 3 GiB at 64 seqs), so more experts stay resident (fewer cold reads, faster prefill copies).
+3. Async swaps: swap copies currently run synchronously between calls (~0.3 ms each round trip, 120–460 ms per 128-step run). Submit them on the copy queue and have the next step wait only at the swapped layer.
+4. Multi-column GEMV for full-VRAM decode batches (unchanged from before).
 
 **Speed work (2026-11-28).** Decode: 30B 128 → **219 tok/s** (llama.cpp CUDA 252), 8B 90 → 142. Prefill (warm, 498 tokens): 30B 378 → 3329, 8B 256 → 2318. Details are in the RESULTS "Decode speed pass", "Prefill GEMM" and "Prefill attention + tensor cores" rows.
 1. ✓ Host overhead 2.3 → 0.15 ms/token: `Session::decode_greedy` records once and resubmits (positions are read from buffers), with GPU argmax and HOST_CACHED readback.

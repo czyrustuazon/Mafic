@@ -200,8 +200,8 @@ fn main() -> Result<()> {
     let c = model.cfg.clone();
     let mut sess = Session::new(&ctx, &model, &profiles, scfg)?;
     println!("model {:?}, prompt {p} tokens; {}", c.arch, ctx.memory_report());
-    if !model.plan.streamed.is_empty() {
-        println!("residency: {} expert layers streamed {:?}", model.plan.streamed.len(), model.plan.streamed);
+    if model.plan.cold > 0 {
+        println!("residency: {} of {} experts per layer cold", model.plan.cold, model.cfg.n_expert);
     }
 
     // --- our free-running greedy continuation ---

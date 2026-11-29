@@ -2,7 +2,7 @@
 //! Run with `--release` (the references are slow in debug).
 
 use anyhow::Result;
-use vulkan_llm_kernels::ops::{moe_group_words, rope_table, GemvConfigs, Ops, XIn};
+use vulkan_llm_kernels::ops::{moe_group_words, rope_table, EMap, EPass, GemvConfigs, Ops, XIn, EMAP_COLD};
 use vulkan_llm_kernels::quant::{dequantize, f16_to_f32, f32_to_f16, random_weights, QType, QK};
 use vulkan_llm_kernels::reference::test_values;
 use vulkan_llm_kernels::GemvConfig;
@@ -585,5 +585,61 @@ fn qk_norm_rope_matches_separate_ops() {
     for (a, b, what) in [(&q1, &q2, "q"), (&kc1, &kc2, "k cache"), (&vc1, &vc2, "v cache")] {
         let want: Vec<f64> = read_f32(&sub, b).iter().map(|&x| x as f64).collect();
         assert_close(&read_f32(&sub, a), &want, 1e-5, 1e-5, &format!("qk_norm_rope {what}"));
+    }
+}
+
+/// M13 expert residency: a hot pass over the VRAM pool plus a cold pass over a second
+/// buffer (shuffled indices) must equal one unmapped MoE dispatch, for the GEMV (every
+/// column its own expert) and the grouped GEMM, on every GEMM path.
+#[test]
+fn moe_expert_map_two_passes() {
+    let Some(Env { ctx }) = env() else { return };
+    let sub = Submitter::new(&ctx).unwrap();
+    let (experts, n, k, tokens, top) = (5usize, 96usize, 512usize, 30usize, 2usize);
+    let slots = tokens * top;
+    // Experts 1 and 3 are cold (cold buffer holds 3 then 1); 0, 2, 4 sit in the pool in order.
+    let map = [0u32, EMAP_COLD | 1, 1, EMAP_COLD, 2];
+    let (hot, cold) = ([0usize, 2, 4], [3usize, 1]);
+    let ids: Vec<u32> = (0..slots).map(|s| ((s * 7 + s / 3) % experts) as u32).collect();
+    let x = test_values(tokens * k, 61);
+    for scalar in [false, true] {
+        let mut ops = Ops::new(&ctx, GemvConfigs::default()).unwrap();
+        if scalar {
+            ops.disable_coopmat();
+        } else if !ops.uses_coopmat() {
+            continue;
+        }
+        for q in [QType::Q4K, QType::Q6K] {
+            let wb = random_weights(q, experts * n, k, 62);
+            let per = wb.len() / experts;
+            let pick = |es: &[usize]| -> Vec<u8> { es.iter().flat_map(|&e| wb[e * per..(e + 1) * per].to_vec()).collect() };
+            let (w, pool, coldb) = (upload(&ctx, &sub, &wb).unwrap(), upload(&ctx, &sub, &pick(&hot)).unwrap(), upload(&ctx, &sub, &pick(&cold)).unwrap());
+            let (xb, idb, mapb) = (upload_f32(&ctx, &sub, &x).unwrap(), upload_u32(&ctx, &sub, &ids).unwrap(), upload_u32(&ctx, &sub, &map).unwrap());
+            let grp = upload_u32(&ctx, &sub, &vec![u32::MAX; moe_group_words(slots as u32, experts as u32) as usize]).unwrap();
+            let (want, got) = (zeros(&ctx, &sub, slots * n).unwrap(), zeros(&ctx, &sub, slots * n).unwrap());
+            let hotm = Some(EMap { map: mapb.whole(), pass: EPass::Hot });
+            let coldm = Some(EMap { map: mapb.whole(), pass: EPass::Cold });
+            // GEMV: slot s reads token s / top.
+            run(&ctx, |rec, ar| {
+                let g = |rec: &mut Recorder, ar: &mut DescriptorArena, wr, y, m| ops.gemv_mapped(rec, ar, q, wr, xb.whole(), XIn::Plain, y, Some(idb.whole()), m, n as u32, k as u32, slots as u32, top as u32, false);
+                g(rec, ar, w.whole(), want.whole(), None)?;
+                g(rec, ar, pool.whole(), got.whole(), hotm)?;
+                g(rec, ar, coldb.whole(), got.whole(), coldm)
+            });
+            assert_eq!(read_f32(&sub, &got), read_f32(&sub, &want), "gemv mapped {}", q.label());
+            // Grouped GEMM.
+            let (want, got) = (zeros(&ctx, &sub, slots * n).unwrap(), zeros(&ctx, &sub, slots * n).unwrap());
+            run(&ctx, |rec, ar| {
+                ops.moe_group(rec, ar, idb.whole(), grp.whole(), slots as u32, experts as u32)?;
+                rec.barrier();
+                let g = |rec: &mut Recorder, ar: &mut DescriptorArena, wr, y, m| {
+                    ops.gemm_q_mapped(rec, ar, q, wr, xb.whole(), y, Some((grp.whole(), experts as u32)), m, slots as u32, n as u32, k as u32, top as u32, false)
+                };
+                g(rec, ar, w.whole(), want.whole(), None)?;
+                g(rec, ar, pool.whole(), got.whole(), hotm)?;
+                g(rec, ar, coldb.whole(), got.whole(), coldm)
+            });
+            assert_eq!(read_f32(&sub, &got), read_f32(&sub, &want), "gemm mapped {} scalar={scalar}", q.label());
+        }
     }
 }

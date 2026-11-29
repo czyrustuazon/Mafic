@@ -15,6 +15,10 @@ path = "src/bin/parity.rs"
 name = "vulkan-llm-batched"
 path = "src/bin/batched.rs"
 
+[[bin]]
+name = "vulkan-llm-route-stats"
+path = "src/bin/route_stats.rs"
+
 [dependencies]
 anyhow.workspace = true
 ash.workspace = true

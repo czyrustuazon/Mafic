@@ -58,8 +58,8 @@ fn main() -> Result<()> {
     let model = Model::load(&ctx, &gguf, Session::vram_estimate(&ModelConfig::from_gguf(&gguf)?, &scfg))?;
     let mut sess = Session::new(&ctx, &model, &profiles, scfg)?;
     eprintln!("{}", ctx.memory_report());
-    if !model.plan.streamed.is_empty() {
-        eprintln!("residency: {} of {} expert layers streamed", model.plan.streamed.len(), model.cfg.n_layer);
+    if model.plan.cold > 0 {
+        eprintln!("residency: {} of {} experts per layer cold (pinned host memory)", model.plan.cold, model.cfg.n_expert);
     }
 
     // Prefill B sequences, then `steps` batched decode steps; returns per-sequence tokens
@@ -128,14 +128,20 @@ fn main() -> Result<()> {
 
     // Warm-up (the GPU idles at low clocks while the model loads).
     run(&mut sess, max_b.min(4), 4)?;
-    println!("|    PP |     TG |    B |   T_PP s | S_PP t/s |   T_TG s | S_TG t/s |");
-    println!("|-------|--------|------|----------|----------|----------|----------|");
+    // Swaps: M13 expert swaps during the row's prefill + decode (count, ms; included in the
+    // times).
+    println!("|    PP |     TG |    B |   T_PP s | S_PP t/s |   T_TG s | S_TG t/s |      swaps |");
+    println!("|-------|--------|------|----------|----------|----------|----------|------------|");
     for &b in &npl {
+        let before = sess.res_stats;
         let (_, t_pp, t_tg) = run(&mut sess, b, ntg)?;
+        let after = sess.res_stats;
         println!(
-            "| {npp:>5} | {ntg:>6} | {b:>4} | {t_pp:>8.3} | {:>8.1} | {t_tg:>8.3} | {:>8.1} |",
+            "| {npp:>5} | {ntg:>6} | {b:>4} | {t_pp:>8.3} | {:>8.1} | {t_tg:>8.3} | {:>8.1} | {:>5} {:>4.0}ms |",
             (b * npp) as f64 / t_pp,
-            (b * ntg) as f64 / t_tg
+            (b * ntg) as f64 / t_tg,
+            after.swaps - before.swaps,
+            after.swap_ms - before.swap_ms
         );
         ctx.memory_check()?;
     }

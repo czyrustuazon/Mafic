@@ -28,6 +28,7 @@ layout(set = 0, binding = 0) readonly buffer W { uint wq[]; };
 layout(set = 0, binding = 1) readonly buffer A { float a[]; };
 layout(set = 0, binding = 2) buffer C { float c[]; };
 layout(set = 0, binding = 3) readonly buffer G { uint grp[]; };
+layout(set = 0, binding = 4) readonly buffer Map { uint emap[]; }; // emap.glsl
 
 layout(push_constant) uniform Push {
     uint m;          // dense: rows; grouped: total slots S
@@ -36,9 +37,11 @@ layout(push_constant) uniform Push {
     uint x_div;
     uint grouped;    // 0 dense, else number of experts E
     uint accumulate; // C += instead of C =
+    uint use_map;    // emap.glsl pass (grouped only)
 };
 
 #include "quant.glsl"
+#include "emap.glsl"
 
 shared float16_t ta[BM * BK]; // A tile, row-major (m, kk) at [m * BK + kk]
 shared float16_t tb[BN * BK]; // B tile, (n, kk) at [n * BK + kk] (= column-major K × N)
@@ -59,6 +62,10 @@ void main() {
     const uint m0 = grouped != 0u ? (tile >> 8) : gl_WorkGroupID.y * BM;
     const uint n0 = gl_WorkGroupID.x * BN;
     const uint e = grouped != 0u ? (tile & 0xFFu) : 0u;
+    uint ew = 0u; // e's index in the bound weights
+    if (grouped != 0u && !emap_lookup(e, ew)) {
+        return; // the other residency pass owns this expert (uniform)
+    }
     const uint rows = grouped != 0u ? grp[e] : m;
     if (m0 >= rows) {
         return;
@@ -85,7 +92,7 @@ void main() {
             const uint s = rows_s[row];
             ta[i] = float16_t(s != 0xFFFFFFFFu ? a[(s / x_div) * k + k0 + kk] : 0.0);
         }
-        stage_b(tid, n0, k0, e, nb);
+        stage_b(tid, n0, k0, ew, nb);
         barrier();
         for (uint kk = 0; kk < BK; kk += 16u) {
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> fa[FM];
