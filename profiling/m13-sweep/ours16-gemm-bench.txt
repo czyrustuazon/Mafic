@@ -1,0 +1,11 @@
+[2026-11-29T05:01:15Z INFO  vulkan_llm_runtime::device] VRAM budget 22.82 GiB (device-local heap 23.57 GiB)
+[2026-11-29T05:01:15Z INFO  vulkan_llm_kernels::profile] autotune profile C:\Users\Zepse\Documents\vulkan-llm-project\profiles/autotune\nvidia-geforce-rtx-4090-2684.json: 44 usable row(s), 0 stale
+[2026-11-29T05:01:15Z INFO  vulkan_llm_graph::model] residency: 18 of 128 experts per layer in pinned host memory (+4 spares; 2.81 GiB host, 14.98 GiB resident, 2 × 64.2 MiB slots)
+[2026-11-29T05:01:37Z INFO  vulkan_llm_graph::model] loaded 48 layers, 17.28 GiB in 22.5s
+model: Qwen3Moe, 48 layers, dim 2048, heads 32/4, vocab 151936, experts 128 (top 8) — 17.28 GiB in 22.5s
+VRAM: ours 15.86 GiB of budget 16.00 GiB (peak 15.86 GiB, 645 allocations: weights 14.98 GiB, kv 384.0 MiB, activations 387.4 MiB, staging 128.4 MiB); driver heap usage 15.98 GiB / budget 22.82 GiB / size 23.57 GiB; pinned host 2.81 GiB
+prefill bench: 546 tokens × 5 runs, median 134.5 ms (4060.1 tok/s; GPU 4090.9 tok/s)
+prefill: 546 tokens in 0.134s (4083.6 tok/s; GPU 4098.7 tok/s)
+decode:  64 tokens in 0.391s (163.9 tok/s; GPU 177.8 tok/s)
+decode per token (ms): record 0.024, submit+wait 5.738 (GPU 5.624), readback 0.000
+prefill bench: 841 tokens � 5 runs, median 167.3 ms (5027.1 tok/s; GPU 5091.0 tok/s)

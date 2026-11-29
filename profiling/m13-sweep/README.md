@@ -1,6 +1,32 @@
 # M13 sweep: Qwen3-Coder-30B-A3B Q4_K_M at a 16 GB cap (2026-11-29)
 
-## Latest: 4096-token chunks, and llama.cpp at ub 4096
+## Final: prefill GEMM rewrite (M13 closed)
+
+Same config: 64-sequence context, 28 experts per layer cold, peak 15.83 GiB, chunk 2048. The
+tensor-core `gemm_qcm` was rewritten (commit 65e4f26). It runs prefill and, at B ≥ 32, the
+batched decode GEMMs. Logs: [r1](ours16-gemm-r1.txt), [r2](ours16-gemm-r2.txt), and the
+other session's [single run](ours16-gemm.txt). The llama.cpp column is the best fitting
+config per row from every sweep, at any ubatch up to 4096.
+
+| B | decode ours | decode llama.cpp CUDA | ratio | prefill ours (r1 / r2) | prefill llama.cpp CUDA | ratio |
+|---|---|---|---|---|---|---|
+| 1 | **143** | 95 | 1.51× | **2234** / 2206 | 148 | 15.0× |
+| 8 | **295** | 225 | 1.31× | **5416** / 5423 | 1727 | 3.14× |
+| 16 | **346** | 282 | 1.23× | **8356** / 8305 | 2756 | 3.02× |
+| 32 | **777** | 147 | 5.3× | **8320** / 8440 | 4167 (ub 4096) | 2.01× |
+| 64 | **1215** | 237 | 5.1× | **8348** / 8374 | 5039 (ub 4096) | **1.66×** |
+| best over B | **1215** | 282 | **4.3×** | **8440** | 5039 | **1.67×** |
+
+- **Targets.** Both M13 targets are now met in every row: prefill ≥ 1.5× and best batched
+  decode ≥ 1.3×.
+- **Correctness** ([verify log](ours16-gemm-verify.txt)). With each sequence's greedy tokens
+  compared against running it alone: B=8 8/8, B=32 29/32, B=64 58/64. These are the same
+  near-tie flips as before the GEMM change.
+- **Single prompt at the cap** ([log](ours16-gemm-bench.txt), 18 cold). A 546-token prompt
+  runs at 4060 tok/s (was 3298 at 491 tokens) and an 841-token prompt at 5027. llama.cpp's
+  pp512 was ≈ 1670 even at ncmoe 10, which doesn't fit the cap.
+
+## Earlier: 4096-token chunks, and llama.cpp at ub 4096
 
 We re-ran our side on the current build (async swaps + multi-column LM head) at both chunk
 sizes. Logs: [ours16-mc-b2048.txt](ours16-mc-b2048.txt), [ours16-mc-b4096.txt](ours16-mc-b4096.txt).
