@@ -10,7 +10,9 @@
 //! larger batches use the tensor-core GEMM (f16 inputs), so near-tie flips are possible.
 //!
 //! Usage: vulkan-llm-batched --model M [--vram-budget 16G] [--npp 128] [--ntg 128]
-//!        [--npl 1,8,16,32] [--verify] [--no-coopmat]
+//!        [--npl 1,8,16,32] [--batch 512] [--verify] [--no-coopmat]
+//!
+//! `--batch` is the prefill chunk (tokens per forward call), like llama.cpp's `-ub`.
 
 use anyhow::{bail, Context, Result};
 use std::time::Instant;
@@ -27,7 +29,7 @@ fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let (mut model_path, mut budget, mut npp, mut ntg) = (None, None, 128usize, 128usize);
     let mut npl: Vec<usize> = vec![1, 8, 16, 32];
-    let (mut verify, mut coopmat) = (false, true);
+    let (mut verify, mut coopmat, mut max_batch) = (false, true, 512u32);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = || args.next().with_context(|| format!("{a} needs a value"));
@@ -39,6 +41,7 @@ fn main() -> Result<()> {
             "--npl" => npl = val()?.split(',').map(|s| s.trim().parse()).collect::<Result<_, _>>()?,
             "--verify" => verify = true,
             "--no-coopmat" => coopmat = false,
+            "--batch" => max_batch = val()?.parse()?,
             other => bail!("unknown argument {other:?}"),
         }
     }
@@ -54,7 +57,7 @@ fn main() -> Result<()> {
         ctx.memory.set_budget(b)?;
     }
     let profiles = KernelProfiles::load_for(&ctx)?;
-    let scfg = SessionConfig { ctx_len: (npp + ntg + 1) as u32, n_seq: max_b as u32, max_batch: 512, coopmat };
+    let scfg = SessionConfig { ctx_len: (npp + ntg + 1) as u32, n_seq: max_b as u32, max_batch, coopmat };
     let model = Model::load(&ctx, &gguf, Session::vram_estimate(&ModelConfig::from_gguf(&gguf)?, &scfg))?;
     let mut sess = Session::new(&ctx, &model, &profiles, scfg)?;
     eprintln!("{}", ctx.memory_report());

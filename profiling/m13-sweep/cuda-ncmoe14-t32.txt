@@ -1,0 +1,24 @@
+﻿llama-batched-bench.exe : 0.00.209.069 W load: control-looking token: 128247 '</s>' was not control-type; this is 
+probably a bug in the model. its type will be overridden
+At 
+C:\Users\Zepse\AppData\Local\Temp\claude\7c51e0a37de5f4ca\0890c78a-f1b3-42e3-9589-2bf14d075597\scratchpad\sweep.ps1:15 
+char:5
++     & $bins[$b] @args *> $log
++     ~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (0.00.209.069 W ...l be overridden:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+0.00.223.041 W llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode 
+none for better performance
+0.04.745.679 W llama_context: n_ctx is not divisible by n_seq_max - rounding down to 32768
+
+llama_batched_bench: n_kv_max = 32768, n_batch = 2048, n_ubatch = 512, flash_attn = -1, is_pp_shared = 0, is_tg_separate = 0, n_gpu_layers = 99, n_threads = 32, n_threads_batch = 32
+
+|    PP |     TG |    B |   N_KV |   T_PP s | S_PP t/s |   T_TG s | S_TG t/s |      T s |    S t/s |
+|-------|--------|------|--------|----------|----------|----------|----------|----------|----------|
+|   128 |    128 |    1 |    256 |    0.779 |   164.38 |    1.399 |    91.46 |    2.178 |   117.53 |
+|   128 |    128 |    8 |   2048 |    0.932 |  1098.23 |    4.644 |   220.52 |    5.576 |   367.28 |
+|   128 |    128 |   16 |   4096 |    1.649 |  1242.14 |    7.431 |   275.59 |    9.080 |   451.10 |
+|   128 |    128 |   32 |   8192 |    3.259 |  1256.72 |   28.939 |   141.54 |   32.199 |   254.42 |
+|   128 |    128 |   64 |  16384 |    6.024 |  1359.94 |   35.198 |   232.74 |   41.222 |   397.46 |
+

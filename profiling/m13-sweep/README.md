@@ -1,0 +1,72 @@
+# M13 sweep: Qwen3-Coder-30B-A3B Q4_K_M at a 16 GB cap (2026-11-29)
+
+RTX 4090, i9-14900KF (8P + 16E), PCIe 4.0 x16, Windows. Every run uses
+`llama-batched-bench`-style settings: npp 128, ntg 128, B = 1/8/16/32/64, and a context
+sized for 64 sequences (llama.cpp `-c 16640`; ours 64 × 257 rows).
+
+**Fairness rule.** A config counts only if its peak GPU memory, measured with nvidia-smi
+over the idle baseline, is no more than ours (15.91–15.96 GiB). llama.cpp has no VRAM cap,
+so its knob is `-ncmoe` (expert layers kept on the CPU). llama.cpp's KV cache is f16 and
+ours is f32 (3 GiB at 64 sequences), so the KV handicap is ours.
+
+Logs: `<build>-ncmoe<N>-<tag>.txt` (llama.cpp CUDA build from Blossom's runtime; Vulkan
+official b12032 release, same commit) and `ours16[-b<chunk>].txt` (`vulkan-llm-batched
+--vram-budget 16G [--batch N]`). Script: `sweep.ps1`.
+
+## Peak VRAM (GiB over baseline)
+
+| Config | Peak | Fits? |
+|---|---|---|
+| ours, chunk 512 / 1024 / 2048 | 15.96 / 15.95 / 15.91 | reference |
+| CUDA ncmoe 10 / 11 / 12 / 13 (ub 512) | 17.38 / 17.07 / 16.70 / 16.39 | no |
+| CUDA ncmoe 14 (ub 512; threads 8/16/24/32) | 16.06–16.08 | ~ (+0.1, counted anyway) |
+| CUDA ncmoe 15 (ub 512) | 15.71 | yes |
+| CUDA ncmoe 14 ub 1024 / ub 2048 | 16.43 / 17.12 | no |
+| CUDA ncmoe 16 ub 1024 | 15.74 | yes |
+| CUDA ncmoe 18 / 19 ub 2048 | 15.75 / 15.45 | yes |
+| Vulkan ncmoe 10 | 17.00 | no |
+| Vulkan ncmoe 14 / 15 | 15.69 / 15.32 | yes |
+
+## Decode (S_TG, tokens/s)
+
+| B | ours (chunk 512) | best llama.cpp CUDA that fits | best llama.cpp Vulkan that fits | ours / CUDA |
+|---|---|---|---|---|
+| 1 | **132** | 95 (ncmoe 14) | 46 (ncmoe 14) | 1.39× |
+| 8 | **240** | 225 (ncmoe 14) | 186 (ncmoe 14) | 1.07× |
+| 16 | 279 | **282** (ncmoe 14) | 232 (ncmoe 14) | 0.99× |
+| 32 | **430** | 147 (ncmoe 14, t16) | 83 (ncmoe 14) | 2.9× |
+| 64 | **620** | 237 (ncmoe 14, t16) | 140 (ncmoe 14) | 2.6× |
+| best over B | **620** | 282 | 232 | **2.2×** |
+
+The decode rows above come from our 64-sequence run (39 of 128 experts per layer cold). With
+a 32-sequence KV (27 cold), our B=32 decode is 512.
+
+## Prefill (S_PP, tokens/s)
+
+| B | ours: chunk 512 / 1024 / 2048 | best llama.cpp CUDA that fits | ours (best) / CUDA |
+|---|---|---|---|
+| 1 | **1173** / 1035 / 781 | 148 (ncmoe 15) | 7.9× |
+| 8 | 1870 / **3169** / 2874 | 1727 (ncmoe 16 ub 1024) | 1.83× |
+| 16 | 1834 / 3005 / **3631** | 2756 (ncmoe 18 ub 2048) | 1.32× |
+| 32 | 1911 / 3310 / **4159** | 3246 (ncmoe 18 ub 2048) | 1.28× |
+| 64 | 1961 / 3489 / **4512** | 3364 (ncmoe 19 ub 2048) | 1.34× |
+
+The llama.cpp Vulkan build fits only at ncmoe ≥ 14, where its prefill is ≤ 780 tok/s.
+
+A single 491-token prompt (`vulkan-llm-run --bench 5`, ctx 4096) runs at 3028 tok/s. llama.cpp
+cannot use a ubatch larger than the prompt, and its pp512 at the cap was ≈ 1670 even at ncmoe
+10, which doesn't fit.
+
+## Reading
+
+- **Decode:** we win from B=1 and at B ≥ 32 (where llama.cpp's CPU experts become the
+  bottleneck), tie at B=8–16, and beat llama.cpp's best decode at any batch size by 2.2×.
+  M13's decode target (≥ 1.3× the best batched decode) is met.
+- **Prefill:** we win everywhere, but against llama.cpp's ub 2048 (which, like our chunked
+  copies, amortizes moving CPU-held experts to the GPU over 2048 tokens) only by 1.28–1.34×
+  at B ≥ 16. M13's ≥ 1.5× prefill target holds for single prompts and B ≤ 8, not yet for
+  large multi-prompt prefill.
+- Both sides trade decode for prefill through the chunk / ubatch size (bigger chunks need
+  more scratch, so we keep more experts cold).
+- Levers that move the prefill gap: f16 KV (frees 1.5 GiB, so ~11 more resident experts
+  per layer at 64 sequences) and a chunk size picked per call instead of per session.
