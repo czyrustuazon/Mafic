@@ -11,6 +11,10 @@ path = "src/bin/matmul.rs"
 name = "vulkan-llm-roofline"
 path = "src/bin/roofline.rs"
 
+[[bin]]
+name = "vulkan-llm-gemmq"
+path = "src/bin/gemmq.rs"
+
 [dependencies]
 anyhow.workspace = true
 bytemuck.workspace = true

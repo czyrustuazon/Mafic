@@ -1,13 +1,27 @@
 // Prefill GEMM on tensor cores (VK_KHR_cooperative_matrix, f16 × f16 → f32, 16×16×16).
 // Same interface and semantics as gemm_q.glsl (dense or MoE-grouped via the tile list;
-// optional accumulate). Included by gemm_qcm_{f32,q4k,q6k}.comp.
+// optional accumulate). Included by gemm_qcm_{f32,q4k,q6k}.comp and gemm_qcm_g_*.comp.
 //
-// Workgroup = 8 subgroups computing a BM × BN tile of C (64 × 128 dense, 32 × 128 grouped:
-// MoE experts see ~BM rows each); subgroup s owns the
-// (BM/2) × 32 block (s / 4, s % 4) as FM × 2 accumulator matrices. Per BK = 32 slab, A
-// (activations, f32 → f16) and B (weights, dequantized → f16 by gemm_stage_b.glsl) are
-// staged in shared memory and fed to coopMatMulAdd; accumulation stays f32. The result goes
-// through shared memory so rows can be scattered (grouped) or accumulated.
+// Workgroup = 8 subgroups computing a BM × BN = 32 × 128 tile of C; subgroup s owns the
+// 16 × 32 block (s / 4, s % 4) as FM × 2 accumulator matrices; accumulation stays f32.
+// (64-row tiles were ~2× slower with the register prefetch below: 17 vs 66–77 TFLOP/s on
+// the 4090, presumably register spills.)
+//
+// Pipeline per BK = 64 slab (4 k-steps):
+//   1. store the slab's packed f16 values (registers) into shared memory; barrier
+//   2. issue the next slab's global loads (raw: f32 activations, quantized weights)
+//   3. MMAs on the shared slab
+//   4. convert the raw next slab to packed f16 in registers (the ALU work overlaps the
+//      tensor cores: it doesn't depend on the MMAs); barrier
+// Shared tiles hold f16 pairs (f16vec2: half the store instructions) with rows padded to
+// BKP = 72 values, so rows start on different banks.
+//
+// Weights per slab: Q4_K: one 32-byte qs chunk per row (low nibbles → first 32 values, high
+// → last 32), two threads per row, one uvec4 each. Q6_K: 32 values per thread from 16-byte
+// runs of ql / qh (blocks are 210 bytes, so runs are read as 5 words + shift).
+//
+// The result leaves through a 16 × 16 staging area per subgroup (rows can be scattered by
+// the grouping, and accumulate reads C).
 
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -16,16 +30,19 @@
 
 const uint WG_SIZE = 256;
 #ifndef CM_BM
-#define CM_BM 64
+#define CM_BM 32
 #endif
-const uint BM = CM_BM;      // 64 dense, 32 grouped (gemm_qcm_g_*)
+const uint BM = CM_BM;
 const uint FM = CM_BM / 32; // 16-row fragments per subgroup
 const uint BN = 128;
-const uint BK = 32;
+const uint BK = 64;
+const uint BKP = BK + 8u;   // padded row stride (values) of the shared tiles
+const uint BKP2 = BKP / 2u; // in f16 pairs
 layout(local_size_x = 256) in;
 
 layout(set = 0, binding = 0) readonly buffer W { uint wq[]; };
-layout(set = 0, binding = 1) readonly buffer A { float a[]; };
+layout(set = 0, binding = 0) readonly buffer W4 { uvec4 w4[]; }; // same buffer, 16-byte view
+layout(set = 0, binding = 1) readonly buffer A { vec4 a4[]; };
 layout(set = 0, binding = 2) buffer C { float c[]; };
 layout(set = 0, binding = 3) readonly buffer G { uint grp[]; };
 layout(set = 0, binding = 4) readonly buffer Map { uint emap[]; }; // emap.glsl
@@ -43,15 +60,183 @@ layout(push_constant) uniform Push {
 #include "quant.glsl"
 #include "emap.glsl"
 
-shared float16_t ta[BM * BK]; // A tile, row-major (m, kk) at [m * BK + kk]
-shared float16_t tb[BN * BK]; // B tile, (n, kk) at [n * BK + kk] (= column-major K × N)
-shared float tc[BM * BN];     // C tile, row-major
+shared f16vec2 ta[BM * BKP2]; // A tile, row-major: values (m, kk) at pair m * BKP2 + kk / 2
+shared f16vec2 tb[BN * BKP2]; // B tile, (n, kk) at pair n * BKP2 + kk / 2 (column-major K × N)
+shared float tcs[8 * 256];    // per-subgroup 16 × 16 output staging
 shared uint rows_s[BM];
 
-void put_b(uint row, uint kk, float v) {
-    tb[row * BK + kk] = float16_t(v);
+// --- A: BM × BK floats per slab, A_V4 vec4 per thread ---
+const uint A_V4 = BM * BK / 4u / WG_SIZE;
+vec4 ra[A_V4];         // raw (next slab)
+f16vec2 pa[2u * A_V4]; // packed (slab to store)
+
+void load_a(uint tid, uint k0) {
+    for (uint r = 0; r < A_V4; ++r) {
+        const uint i = tid + WG_SIZE * r;
+        const uint row = i / (BK / 4u), c4 = i % (BK / 4u);
+        const uint s = rows_s[row];
+        ra[r] = s != 0xFFFFFFFFu ? a4[((s / x_div) * k + k0) / 4u + c4] : vec4(0.0);
+    }
 }
-#include "gemm_stage_b.glsl"
+
+void convert_a() {
+    for (uint r = 0; r < A_V4; ++r) {
+        pa[2u * r] = f16vec2(ra[r].xy);
+        pa[2u * r + 1u] = f16vec2(ra[r].zw);
+    }
+}
+
+void store_a(uint tid) {
+    for (uint r = 0; r < A_V4; ++r) {
+        const uint i = tid + WG_SIZE * r;
+        const uint row = i / (BK / 4u), c4 = i % (BK / 4u);
+        const uint o = row * BKP2 + c4 * 2u;
+        ta[o] = pa[2u * r];
+        ta[o + 1u] = pa[2u * r + 1u];
+    }
+}
+
+// --- B: BN × BK weights per slab; thread → (row tid / 2, part tid % 2), 32 values: kk in
+// [16 part, 16 part + 16) and [32 + 16 part, 32 + 16 part + 16) ---
+f16vec2 pb[16]; // packed: pairs 0..7 → first run, 8..15 → second run
+
+void store_b(uint tid) {
+    const uint row = tid >> 1, part = tid & 1u;
+    const uint o = row * BKP2 + 8u * part;
+    for (uint i = 0; i < 8u; ++i) {
+        tb[o + i] = pb[i];
+        tb[o + 16u + i] = pb[8u + i];
+    }
+}
+
+#if QTYPE == 12
+uvec4 rb_q; // 16 bytes of the row's 32-byte qs chunk
+uvec4 rb_h; // block header: d, dmin | 12 scale bytes
+bool rb_ok;
+
+void load_b(uint tid, uint n0, uint k0, uint e, uint nb) {
+    const uint row = tid >> 1, part = tid & 1u;
+    const uint gn = n0 + row;
+    rb_ok = gn < n;
+    if (rb_ok) {
+        const uint blk = (e * n + gn) * nb + k0 / QK;
+        const uint j = (k0 % QK) / 64u; // qs chunk
+        rb_h = w4[blk * 9u];
+        rb_q = w4[blk * 9u + 1u + 2u * j + part];
+    }
+}
+
+uint sbyte(uvec3 s, uint i) {
+    return (s[i >> 2] >> ((i & 3u) << 3)) & 0xFFu;
+}
+
+void scale_min_h(uvec3 s, uint j, out float sc, out float mn) {
+    if (j < 4u) {
+        sc = float(sbyte(s, j) & 63u);
+        mn = float(sbyte(s, j + 4u) & 63u);
+    } else {
+        sc = float((sbyte(s, j + 4u) & 0xFu) | ((sbyte(s, j - 4u) >> 6) << 4));
+        mn = float((sbyte(s, j + 4u) >> 4) | ((sbyte(s, j) >> 6) << 4));
+    }
+}
+
+// Byte b of the chunk → kk = b (low nibble, sub-block 2j), 32 + b (high, 2j + 1).
+void convert_b(uint k0, uint n0, uint e, uint nb) {
+    if (!rb_ok) {
+        for (uint i = 0; i < 16u; ++i) {
+            pb[i] = f16vec2(0.0);
+        }
+        return;
+    }
+    const uint j = (k0 % QK) / 64u;
+    const vec2 dm = unpackHalf2x16(rb_h.x);
+    float sc0, mn0, sc1, mn1;
+    scale_min_h(rb_h.yzw, 2u * j, sc0, mn0);
+    scale_min_h(rb_h.yzw, 2u * j + 1u, sc1, mn1);
+    const float d0 = dm.x * sc0, m0 = dm.y * mn0, d1 = dm.x * sc1, m1 = dm.y * mn1;
+    for (uint w = 0; w < 4u; ++w) {
+        const uint q = rb_q[w];
+        for (uint b = 0; b < 4u; b += 2u) {
+            const uint q0 = q >> (8u * b), q1 = q >> (8u * b + 8u);
+            pb[2u * w + b / 2u] = f16vec2(d0 * float(q0 & 0xFu) - m0, d0 * float(q1 & 0xFu) - m0);
+            pb[8u + 2u * w + b / 2u] = f16vec2(d1 * float((q0 >> 4) & 0xFu) - m1, d1 * float((q1 >> 4) & 0xFu) - m1);
+        }
+    }
+}
+#elif QTYPE == 14
+uvec4 rb_l0, rb_l1, rb_hq; // 16 bytes each: ql run (group 2gp), ql run (2gp+1), qh run
+float rb_s0, rb_s1;        // d · scale of the two groups
+bool rb_ok;
+
+// 16 bytes starting at byte `off` (any alignment).
+uvec4 load16(uint off) {
+    const uint w = off >> 2, sh = (off & 3u) * 8u;
+    const uint x0 = wq[w], x1 = wq[w + 1u], x2 = wq[w + 2u], x3 = wq[w + 3u];
+    if (sh == 0u) {
+        return uvec4(x0, x1, x2, x3);
+    }
+    const uint x4 = wq[w + 4u];
+    return uvec4((x0 >> sh) | (x1 << (32u - sh)), (x1 >> sh) | (x2 << (32u - sh)),
+                 (x2 >> sh) | (x3 << (32u - sh)), (x3 >> sh) | (x4 << (32u - sh)));
+}
+
+void load_b(uint tid, uint n0, uint k0, uint e, uint nb) {
+    const uint row = tid >> 1, part = tid & 1u;
+    const uint gn = n0 + row;
+    rb_ok = gn < n;
+    if (rb_ok) {
+        const uint b0 = ((e * n + gn) * nb + k0 / QK) * 210u;
+        const uint s64 = (k0 % QK) / 64u, h = s64 >> 1, gp = s64 & 1u;
+        // Values 128h + 32g + l, g ∈ {2gp, 2gp+1}, l ∈ [16 part, 16 part + 16).
+        rb_l0 = load16(b0 + 64u * h + 16u * part);
+        rb_l1 = load16(b0 + 64u * h + 32u + 16u * part);
+        rb_hq = load16(b0 + 128u + 32u * h + 16u * part);
+        const float d = unpackHalf2x16(q_byte(b0 + 208u) | (q_byte(b0 + 209u) << 8)).x;
+        rb_s0 = d * float(q6k_scale(b0, 8u * h + part + 4u * gp));
+        rb_s1 = d * float(q6k_scale(b0, 8u * h + part + 4u * gp + 2u));
+    }
+}
+
+// Group 2gp → kk = l, group 2gp+1 → kk = 32 + l.
+float q6v(uvec4 l, uvec4 hq, uint w, uint b, uint nsh, uint hsh, float s) {
+    const uint sh = 8u * b;
+    const uint lo = (l[w] >> (sh + nsh)) & 0xFu;
+    const uint hi = (hq[w] >> (sh + hsh)) & 3u;
+    return s * float(int(lo | (hi << 4)) - 32);
+}
+
+void convert_b(uint k0, uint n0, uint e, uint nb) {
+    if (!rb_ok) {
+        for (uint i = 0; i < 16u; ++i) {
+            pb[i] = f16vec2(0.0);
+        }
+        return;
+    }
+    const uint gp = ((k0 % QK) / 64u) & 1u;
+    const uint nsh = 4u * gp; // ql nibble: low for groups 0/1, high for 2/3
+    for (uint w = 0; w < 4u; ++w) {
+        for (uint b = 0; b < 4u; b += 2u) {
+            pb[2u * w + b / 2u] = f16vec2(q6v(rb_l0, rb_hq, w, b, nsh, 4u * gp, rb_s0), q6v(rb_l0, rb_hq, w, b + 1u, nsh, 4u * gp, rb_s0));
+            pb[8u + 2u * w + b / 2u] = f16vec2(q6v(rb_l1, rb_hq, w, b, nsh, 4u * gp + 2u, rb_s1), q6v(rb_l1, rb_hq, w, b + 1u, nsh, 4u * gp + 2u, rb_s1));
+        }
+    }
+}
+#else
+// Generic (f32 weights): dequantized at convert time (no raw prefetch).
+void load_b(uint tid, uint n0, uint k0, uint e, uint nb) {
+}
+
+void convert_b(uint k0, uint n0, uint e, uint nb) {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint row = tid >> 1, part = tid & 1u;
+    const uint gn = n0 + row;
+    for (uint i = 0; i < 16u; ++i) {
+        const uint kk = (i < 8u ? 16u * part : 32u + 16u * part) + 2u * (i % 8u);
+        const uint gk = k0 + kk;
+        pb[i] = gn < n ? f16vec2(dq1((e * n + gn) * nb + gk / QK, gk % QK), dq1((e * n + gn) * nb + (gk + 1u) / QK, (gk + 1u) % QK)) : f16vec2(0.0);
+    }
+}
+#endif
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
@@ -86,22 +271,27 @@ void main() {
         }
     }
 
+    load_a(tid, 0u);
+    load_b(tid, n0, 0u, ew, nb);
+    convert_a();
+    convert_b(0u, n0, ew, nb);
     for (uint k0 = 0; k0 < k; k0 += BK) {
-        for (uint i = tid; i < BM * BK; i += WG_SIZE) {
-            const uint row = i / BK, kk = i % BK;
-            const uint s = rows_s[row];
-            ta[i] = float16_t(s != 0xFFFFFFFFu ? a[(s / x_div) * k + k0 + kk] : 0.0);
-        }
-        stage_b(tid, n0, k0, ew, nb);
+        store_a(tid);
+        store_b(tid);
         barrier();
+        const bool more = k0 + BK < k;
+        if (more) {
+            load_a(tid, k0 + BK);
+            load_b(tid, n0, k0 + BK, ew, nb);
+        }
         for (uint kk = 0; kk < BK; kk += 16u) {
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> fa[FM];
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fb[2];
             for (uint i = 0; i < FM; ++i) {
-                coopMatLoad(fa[i], ta, (rm + 16u * i) * BK + kk, BK, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(fa[i], ta, (rm + 16u * i) * BKP2 + kk / 2u, BKP2, gl_CooperativeMatrixLayoutRowMajor);
             }
             for (uint j = 0; j < 2u; ++j) {
-                coopMatLoad(fb[j], tb, (cn + 16u * j) * BK + kk, BK, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(fb[j], tb, (cn + 16u * j) * BKP2 + kk / 2u, BKP2, gl_CooperativeMatrixLayoutColumnMajor);
             }
             for (uint i = 0; i < FM; ++i) {
                 for (uint j = 0; j < 2u; ++j) {
@@ -109,22 +299,29 @@ void main() {
                 }
             }
         }
+        if (more) {
+            convert_a();
+            convert_b(k0 + BK, n0, ew, nb);
+        }
         barrier();
     }
 
+    // Each subgroup writes its fragments through its own 16 × 16 staging area.
+    const uint lane = gl_SubgroupInvocationID;
     for (uint i = 0; i < FM; ++i) {
         for (uint j = 0; j < 2u; ++j) {
-            coopMatStore(acc[i][j], tc, (rm + 16u * i) * BN + cn + 16u * j, BN, gl_CooperativeMatrixLayoutRowMajor);
-        }
-    }
-    barrier();
-    for (uint i = tid; i < BM * BN; i += WG_SIZE) {
-        const uint row = i / BN, col = i % BN;
-        const uint s = rows_s[row];
-        const uint gn = n0 + col;
-        if (s != 0xFFFFFFFFu && gn < n) {
-            const uint ci = s * n + gn;
-            c[ci] = accumulate != 0u ? c[ci] + tc[i] : tc[i];
+            coopMatStore(acc[i][j], tcs, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint q = lane; q < 256u; q += 32u) {
+                const uint s = rows_s[rm + 16u * i + q / 16u];
+                const uint gn = n0 + cn + 16u * j + q % 16u;
+                if (s != 0xFFFFFFFFu && gn < n) {
+                    const uint ci = s * n + gn;
+                    c[ci] = accumulate != 0u ? c[ci] + tcs[sg * 256u + q] : tcs[sg * 256u + q];
+                }
+            }
+            subgroupBarrier();
         }
     }
 }

@@ -59,8 +59,8 @@ const ATTN_PREFILL_MIN: u32 = 16;
 const GEMM_Q_DENSE: GemmConfig = GemmConfig { bm: 64, bn: 64, bk: 32, tm: 4, tn: 4 };
 const GEMM_Q_GROUPED: GemmConfig = GemmConfig { bm: 32, bn: 64, bk: 32, tm: 2, tn: 4 };
 /// Tensor-core GEMM tile (fixed in gemm_qcm.glsl; tm/tn unused).
-const GEMM_CM: GemmConfig = GemmConfig { bm: 64, bn: 128, bk: 32, tm: 1, tn: 1 };
-const GEMM_CM_GROUPED: GemmConfig = GemmConfig { bm: 32, bn: 128, bk: 32, tm: 1, tn: 1 };
+const GEMM_CM: GemmConfig = GemmConfig { bm: 32, bn: 128, bk: 64, tm: 1, tn: 1 };
+const GEMM_CM_GROUPED: GemmConfig = GemmConfig { bm: 32, bn: 128, bk: 64, tm: 1, tn: 1 };
 
 fn ew_groups(n: u32) -> u32 {
     n.div_ceil(EW_WG).clamp(1, EW_MAX_GROUPS)
