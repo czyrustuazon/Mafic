@@ -1,6 +1,47 @@
 # M13 sweep: Qwen3-Coder-30B-A3B Q4_K_M at a 16 GB cap (2026-11-29)
 
-## Latest: async swaps + multi-column LM head
+## Latest: 4096-token chunks, and llama.cpp at ub 4096
+
+We re-ran our side on the current build (async swaps + multi-column LM head) at both chunk
+sizes. Logs: [ours16-mc-b2048.txt](ours16-mc-b2048.txt), [ours16-mc-b4096.txt](ours16-mc-b4096.txt).
+We also swept llama.cpp CUDA at `-b 4096 -ub 4096`. Logs: `cuda-ncmoe{20,22,24}-ub4096[r].txt`.
+The `r` logs are a clean re-run: the first pass of our side overlapped another GPU job, and
+those numbers were discarded.
+
+**Peak VRAM at ub 4096.**
+
+| ncmoe | Peak (GiB over baseline) | Fits our cap? |
+|---|---|---|
+| 20 | 16.54 | no |
+| 22 | 15.84 | yes |
+| 24 | 15.16 | yes |
+
+**Our chunk size makes no difference.** At B=64, 4096-token chunks give 5099 tok/s and
+2048-token chunks give 5190. The 4096 run keeps 29 experts per layer cold, against 28 at
+2048, and decode is the same at both sizes. So we keep 2048. Prefill at B ≥ 16 levels off at
+about 5200 tok/s, which points at GEMM speed as the limit, not chunk size.
+
+**llama.cpp gains a lot from ub 4096.** The ub 4096 configs that fit raise llama.cpp's best
+prefill at B=32 from 3246 to 4167 (ncmoe 24) and at B=64 from 3364 to 5039 (ncmoe 22). At
+B ≤ 16 its earlier ub 512–2048 configs stay the best. The cost is decode: 163 tok/s at B=64
+with ub 4096.
+
+**Ours (chunk 2048) against the best llama.cpp CUDA config that fits, at any ubatch:**
+
+| B | decode ours | decode llama.cpp CUDA | ratio | prefill ours | prefill llama.cpp CUDA | ratio |
+|---|---|---|---|---|---|---|
+| 1 | **142** | 95 | 1.49× | **1404** | 148 | 9.5× |
+| 8 | **293** | 225 | 1.30× | **4692** | 1727 | 2.72× |
+| 16 | **344** | 282 | 1.22× | **5233** | 2756 | 1.90× |
+| 32 | **521** | 147 | 3.5× | **5173** | 4167 (ub 4096) | 1.24× |
+| 64 | **796** | 237 | 3.4× | **5190** | 5039 (ub 4096) | **1.03×** |
+
+We are still ahead in every row. Large-batch prefill, though, is now close to a tie against
+ub 4096: the two ub 4096 runs at ncmoe 22 gave 4671 and 5039 at B=64. Prefill reaches ≥ 1.5×
+only at B ≤ 16. Within the cap, llama.cpp cannot get its best decode and its best prefill
+from the same config. Its ub 4096 config decodes at 163 tok/s at B=64, against our 796.
+
+## Earlier: async swaps + multi-column LM head
 
 Same config ([log](ours16-async-mc.txt)). The LM head now reads its weights once per 4
 decode rows, and gemv_q was re-tuned.
