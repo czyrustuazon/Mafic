@@ -75,7 +75,7 @@ fn main() -> Result<()> {
     let ctx = DeviceContext::bootstrap()?;
     let profiles = KernelProfiles::load_for(&ctx)?;
     let n_seq = (ncal + neval) as u32;
-    let scfg = SessionConfig { ctx_len: (npp + ntg + 1) as u32, n_seq, max_batch: npp.max(neval) as u32, coopmat: true };
+    let scfg = SessionConfig { ctx_len: (npp + ntg + 1) as u32, n_seq, max_batch: npp.max(neval) as u32, coopmat: true, kv_f16: true };
     let model = Model::load(&ctx, &gguf, Session::vram_estimate(&cfg, &scfg))?;
     let mut sess = Session::new(&ctx, &model, &profiles, scfg)?;
     sess.enable_capture()?;

@@ -23,6 +23,8 @@ pub struct DeviceContext {
     /// VK_KHR_cooperative_matrix enabled with an f16 × f16 → f32, 16×16×16, subgroup-scope
     /// configuration (tensor cores). Off with VULKAN_LLM_NO_COOPMAT=1.
     pub coopmat_f16: bool,
+    /// storageBuffer16BitAccess + shaderFloat16 enabled: f16 KV cache (M13).
+    pub storage_f16: bool,
     /// VK_EXT_memory_budget enabled (heap budget/usage queries).
     pub memory_budget_ext: bool,
     /// M10 VRAM accounting and budget for every device-local allocation.
@@ -153,6 +155,17 @@ impl DeviceContext {
             features12 = features12.shader_float16(true).vulkan_memory_model(true).vulkan_memory_model_device_scope(true);
             device_exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
         }
+        // M13: f16 KV cache (16-bit storage buffers, f16 conversions in shaders).
+        let storage_f16 = {
+            let (mut f11, mut f12) = (vk::PhysicalDeviceVulkan11Features::default(), vk::PhysicalDeviceVulkan12Features::default());
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12);
+            unsafe { instance.get_physical_device_features2(physical_device.handle, &mut f2) };
+            f11.storage_buffer16_bit_access == vk::TRUE && f12.shader_float16 == vk::TRUE
+        };
+        let mut features11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(storage_f16);
+        if storage_f16 {
+            features12 = features12.shader_float16(true);
+        }
         // M10: VK_EXT_memory_budget for per-heap budget/usage (WDDM demotion checks).
         let memory_budget_ext = has_device_extension(&instance, physical_device.handle, vk::EXT_MEMORY_BUDGET_NAME);
         if memory_budget_ext {
@@ -164,7 +177,8 @@ impl DeviceContext {
                 .queue_create_infos(&queue_infos)
                 .enabled_extension_names(&device_exts)
                 .push_next(&mut features13)
-                .push_next(&mut features12);
+                .push_next(&mut features12)
+                .push_next(&mut features11);
             let info = if coopmat_f16 { info.push_next(&mut coopmat_features) } else { info };
             instance
                 .create_device(physical_device.handle, &info, None)
@@ -195,6 +209,7 @@ impl DeviceContext {
             properties,
             summary,
             coopmat_f16,
+            storage_f16,
             memory_budget_ext,
             memory: MemoryTracker::new(u64::MAX),
             debug_messenger,

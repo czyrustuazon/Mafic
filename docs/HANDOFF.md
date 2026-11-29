@@ -1,7 +1,7 @@
 # Handoff — next session
 
 **Date scaffolded:** 2026-11-20  
-**Milestone status (2026-11-28):** **M0–M9 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** **M9 parity vs llama.cpp passes on both models.** Speed work done (decode 0.85× llama.cpp Vulkan). **M10 VRAM budget, M11 residency and M12 copy/compute overlap done** (30B under a 16 GB cap: prefill 2984 tok/s). Multi-sequence batched decode done. **M13 per-expert residency done (2026-11-29):** at 16 GB, B=32 decode 512 tok/s (1.45× llama.cpp CUDA's best batched decode at the cap), B=1 142 (CUDA 109), prefill 2650–3028. **llama.cpp sweep done:** at a matched peak, decode is 2.2× its best and prefill is 1.28–1.83× (≥ 1.5× only for B ≤ 8). Next: f16 KV + per-call chunk size to close the prefill target, then async swaps.
+**Milestone status (2026-11-28):** **M0–M9 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** **M9 parity vs llama.cpp passes on both models.** Speed work done (decode 0.85× llama.cpp Vulkan). **M10 VRAM budget, M11 residency and M12 copy/compute overlap done** (30B under a 16 GB cap: prefill 2984 tok/s). Multi-sequence batched decode done. **M13 per-expert residency done (2026-11-29):** at 16 GB, B=32 decode 512 tok/s (1.45× llama.cpp CUDA's best batched decode at the cap), B=1 142 (CUDA 109), prefill 2650–3028. **llama.cpp sweep + f16 KV / 2048-token chunks done:** at a matched 16 GB peak we beat the best fitting llama.cpp CUDA config in every row (decode 1.11–3.5×, best over B 2.9×; prefill 1.46–9.8×, ≥ 1.5× except B=64). Next: decide on closing M13, then async swaps.
 
 ## ▶ Resume here (2026-11-29, after M13 per-expert residency; jump to "M13 per-expert residency" below)
 
@@ -94,10 +94,20 @@ cargo test --release --workspace                                 # all CPU-refer
 - **Prefill:** ours (chunk 512/1024/2048, new `vulkan-llm-batched --batch N`) beats CUDA's best fitting ub by 7.9×/1.83× at B=1/8 but only 1.28–1.34× at B ≥ 16. llama.cpp's ub 2048 amortizes moving CPU-held experts to the GPU just like our slot copies.
 - **M13 status.** The decode target is met. The prefill ≥ 1.5× target holds for single prompts and small batches, not for large multi-prompt prefill, so M13 stays open.
 
+**f16 KV + chunk-independent scratch (done 2026-11-29).**
+- **f16 KV.** `kv_type.glsl` + `*_f16.comp` wrappers around shared bodies (`kv_store`, `qk_norm_rope`, `attention`, `attn_split`, `attn_prefill` are now `.glsl` bodies with f32 and f16 `.comp` variants). `Ops::enable_kv_f16` swaps those five pipelines, and `ops.kv_bytes()` gives the element size. The device enables `storageBuffer16BitAccess` + `shaderFloat16` when supported (`ctx.storage_f16`). `SessionConfig.kv_f16` defaults to on. parity/batched turn it off with `--no-coopmat` (exact path), and batched has `--kv-f32`. Tests: `kv_store_f16`, plus the attention cases over an f16 cache.
+- **Scratch.** `Ops::attention_scratch_session` sizes split-KV scratch for max(n_seq, 15) rows (the only callers of the split path), not `max_batch` rows (1.1 GB at 2048). The MoE FFN runs in sub-chunks of ≤ `MOE_CHUNK` = 2048 rows (env `VULKAN_LLM_MOE_CHUNK`; smaller re-reads expert weights per sub-chunk and is slower). `ScratchSizes` feeds both `vram_estimate` and `Session::new`. The default `max_batch` is now 2048 (`vulkan-llm-batched --batch`, default 2048).
+- **Correctness.** Exact parity is unchanged with `VULKAN_LLM_MOE_CHUNK=64` (sub-chunking forced). Tensor-core + f16 KV parity is 3/3 at the cap, within llama.cpp's floor. Batched verify is identical at B ≤ 16. B=64 is 58/64, near-tie flips from token 8+; the old settings give 61/64.
+- **Result** (64 sequences, peak 15.92 GiB, 28 cold, was 39–48), vs the best fitting llama.cpp CUDA:
+  - Decode: 134/269/314/518/797 at B=1/8/16/32/64 (1.41/1.20/1.11/3.5/3.4×; best over B 2.9×).
+  - Prefill: 1446/3983/4811/4855/4926 (9.8/2.31/1.75/1.50/1.46×).
+  - Single 491-token prompt: 3298 tok/s at the cap.
+  - Every row now wins, and prefill is ≥ 1.5× except B=64 at 1.46×. Details: [profiling/m13-sweep/README.md](../profiling/m13-sweep/README.md).
+
 **Next.**
-1. f16 KV cache: halves KV (1.5 GiB at 32 × 257, 3 GiB at 64 seqs), so ~11 more experts per layer stay resident. That means fewer cold bytes per prefill chunk and fewer cold reads in decode. Then re-run the sweep (ours only; the llama.cpp logs are saved).
-2. Pick the chunk size per call (large for prefill, with scratch sized for it) instead of a session-wide `max_batch`, so prefill gets 2048-token chunks without costing decode residency. Today a larger chunk keeps more experts cold (chunk 2048: 48 cold vs 39).
-3. Async swaps: swap copies currently run synchronously between calls (~0.3 ms each round trip, 120–780 ms per 128-step run). Submit them on the copy queue and have the next step wait only at the swapped layer. This mainly helps B=8–16 decode.
+1. Decide whether 1.46× at B=64 closes M13 (the exit gate, "win against the strongest llama.cpp config", holds in every row).
+2. Async swaps: swap copies run synchronously between calls (~100–290 ms per 128-step run). Submit them on the copy queue and have the next step wait only at the swapped layer.
+3. Larger prefill chunks (4096) for B=64. A fair comparison needs llama.cpp at `-b/-ub 4096` too.
 4. Multi-column GEMV for full-VRAM decode batches (unchanged from before).
 
 **Speed work (2026-11-28).** Decode: 30B 128 → **219 tok/s** (llama.cpp CUDA 252), 8B 90 → 142. Prefill (warm, 498 tokens): 30B 378 → 3329, 8B 256 → 2318. Details are in the RESULTS "Decode speed pass", "Prefill GEMM" and "Prefill attention + tensor cores" rows.

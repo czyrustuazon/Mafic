@@ -33,11 +33,53 @@ pub struct SessionConfig {
     /// Run prefill GEMMs on tensor cores (f16 inputs, f32 accumulate) when the device
     /// supports cooperative matrices; false = scalar FP32 everywhere (exact-reference checks).
     pub coopmat: bool,
+    /// M13: f16 KV cache (half the VRAM; values rounded to f16, attention math in f32).
+    /// false = f32 cache (exact-reference checks).
+    pub kv_f16: bool,
 }
 
 impl Default for SessionConfig {
     fn default() -> Self {
-        Self { ctx_len: 4096, n_seq: 1, max_batch: 512, coopmat: true }
+        Self { ctx_len: 4096, n_seq: 1, max_batch: 2048, coopmat: true, kv_f16: true }
+    }
+}
+
+/// MoE FFNs run over sub-chunks of at most this many rows, so the expert scratch (slots ×
+/// expert FFN width, slots × dim) stops growing with the prefill chunk (`max_batch`).
+/// Each sub-chunk re-reads every routed expert's weights, so smaller is slower: 30B at a
+/// 16 GB cap, 2048-token chunks, B=64 prefill 4191 tok/s at 512, 4668 at 1024, 4926 at 2048
+/// (2048 costs one more cold expert per layer than 512; decode unchanged).
+const MOE_CHUNK: u32 = 2048;
+
+/// MOE_CHUNK, overridable with VULKAN_LLM_MOE_CHUNK (tests: force sub-chunking on short prompts).
+fn moe_chunk() -> u32 {
+    std::env::var("VULKAN_LLM_MOE_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&v: &u32| v > 0).unwrap_or(MOE_CHUNK)
+}
+
+/// Scratch and KV sizes for a model under a session config (shared by
+/// [`Session::vram_estimate`] and [`Session::new`]).
+struct ScratchSizes {
+    /// Rows per chunk, and rows per MoE sub-chunk.
+    t: u64,
+    mt: u64,
+    /// MoE slots per sub-chunk; FFN activation columns.
+    slots: u64,
+    ffn_cols: u64,
+    /// Attention scores scratch, floats.
+    scores: u64,
+    /// One layer's K (or V) cache, bytes.
+    kv_layer_bytes: u64,
+}
+
+impl ScratchSizes {
+    fn of(c: &crate::ModelConfig, cfg: &SessionConfig) -> Self {
+        let t = cfg.max_batch as u64;
+        let mt = t.min(moe_chunk() as u64);
+        let slots = mt * c.n_expert_used.max(1) as u64;
+        let ffn_cols = (t * c.ffn as u64).max(slots * c.expert_ffn as u64);
+        let scores = Ops::attention_scratch_session(cfg.max_batch, cfg.n_seq, c.n_head, c.n_kv_head, c.head_dim, cfg.ctx_len);
+        let kv_layer_bytes = cfg.n_seq as u64 * cfg.ctx_len as u64 * c.kv_dim() as u64 * if cfg.kv_f16 { 2 } else { 4 };
+        Self { t, mt, slots, ffn_cols, scores, kv_layer_bytes }
     }
 }
 
@@ -190,20 +232,18 @@ impl<'a, 'm> Session<'a, 'm> {
     /// RoPE table, scratch), so [`Model::load`] can keep them free in the VRAM budget.
     /// Includes a 64 MiB margin for driver alignment.
     pub fn vram_estimate(c: &crate::ModelConfig, cfg: &SessionConfig) -> u64 {
-        let t = cfg.max_batch as u64;
-        let slots = t * c.n_expert_used.max(1) as u64;
-        let ffn_cols = (t * c.ffn as u64).max(slots * c.expert_ffn as u64);
-        let kv = 2 * c.n_layer as u64 * cfg.n_seq as u64 * cfg.ctx_len as u64 * c.kv_dim() as u64 * 4;
+        let z = ScratchSizes::of(c, cfg);
+        let kv = 2 * c.n_layer as u64 * z.kv_layer_bytes;
         let rope = cfg.ctx_len as u64 * c.head_dim as u64 / 2 * 8;
-        let floats = t * c.dim as u64 * 2
-            + t * c.q_dim() as u64 * 2
-            + t * c.kv_dim() as u64 * 2
-            + Ops::attention_scratch_floats(t as u32, c.n_head, c.head_dim, cfg.ctx_len)
-            + 3 * ffn_cols
-            + t * c.n_expert.max(1) as u64
-            + slots * c.dim as u64
-            + 2 * slots
-            + moe_group_words(slots as u32, c.n_expert.max(1))
+        let floats = z.t * c.dim as u64 * 2 // x, h
+            + z.t * c.q_dim() as u64 * 2
+            + z.t * c.kv_dim() as u64 * 2
+            + z.scores
+            + 3 * z.ffn_cols
+            + z.mt * c.n_expert.max(1) as u64
+            + z.slots * c.dim as u64
+            + 2 * z.slots
+            + moe_group_words(z.slots as u32, c.n_expert.max(1))
             + c.vocab as u64 * cfg.n_seq as u64;
         kv + rope + floats * 4 + (64 << 20)
     }
@@ -218,7 +258,12 @@ impl<'a, 'm> Session<'a, 'm> {
             ops.disable_coopmat();
         }
         ensure!(cfg.n_seq >= 1, "n_seq must be >= 1");
-        let kv_bytes = cfg.n_seq as u64 * cfg.ctx_len as u64 * c.kv_dim() as u64 * 4;
+        ensure!(!cfg.kv_f16 || ctx.storage_f16, "f16 KV cache needs storageBuffer16BitAccess (set SessionConfig.kv_f16 = false)");
+        if cfg.kv_f16 {
+            ops.enable_kv_f16()?;
+        }
+        let z = ScratchSizes::of(c, &cfg);
+        let kv_bytes = z.kv_layer_bytes;
         let mut k_cache = Vec::with_capacity(c.n_layer as usize);
         let mut v_cache = Vec::with_capacity(c.n_layer as usize);
         for _ in 0..c.n_layer {
@@ -229,18 +274,17 @@ impl<'a, 'm> Session<'a, 'm> {
         let table = rope_table(cfg.ctx_len, c.head_dim, c.rope_base);
         let rope = DeviceBuffer::new_class(ctx, (table.len() * 8) as u64, MemClass::Activations)?;
         sub.upload(&rope, bytemuck::cast_slice(&table))?;
-        let slots = t * c.n_expert_used.max(1) as u64;
-        let ffn_cols = (t * c.ffn as u64).max(slots * c.expert_ffn as u64);
+        let (slots, ffn_cols) = (z.slots, z.ffn_cols);
         let s = Scratch {
             x: f32_buf(ctx, t * c.dim as u64)?,
             q: f32_buf(ctx, t * c.q_dim() as u64)?,
             k: f32_buf(ctx, t * c.kv_dim() as u64)?,
             v: f32_buf(ctx, t * c.kv_dim() as u64)?,
             attn: f32_buf(ctx, t * c.q_dim() as u64)?,
-            scores: f32_buf(ctx, Ops::attention_scratch_floats(t as u32, c.n_head, c.head_dim, cfg.ctx_len))?,
+            scores: f32_buf(ctx, z.scores)?,
             gate: f32_buf(ctx, 2 * ffn_cols)?, // fused gate|up output
             up: f32_buf(ctx, ffn_cols)?,
-            router_logits: f32_buf(ctx, t * c.n_expert.max(1) as u64)?,
+            router_logits: f32_buf(ctx, z.mt * c.n_expert.max(1) as u64)?,
             expert_out: f32_buf(ctx, slots * c.dim as u64)?,
             expert_ids: f32_buf(ctx, slots)?,
             expert_w: f32_buf(ctx, slots)?,
@@ -881,11 +925,6 @@ impl<'a> Graph<'a, '_> {
                 }
                 Ffn::Moe { router, gate_up, down } => {
                     let k = c.n_expert_used;
-                    let slots = t * k;
-                    let logits = s.router_logits.slice(0, t as u64 * c.n_expert as u64 * f);
-                    let ids = s.expert_ids.slice(0, slots as u64 * 4);
-                    let wts = s.expert_w.slice(0, slots as u64 * 4);
-                    let grp = s.groups.slice(0, moe_group_words(slots, c.n_expert) * 4);
                     // M13: a partially resident layer runs each expert projection twice: the
                     // hot pass over its VRAM pool, the cold pass over its host entries, read in
                     // place from pinned memory (short chunks touch few cold experts: only those
@@ -919,50 +958,71 @@ impl<'a> Graph<'a, '_> {
                         };
                         passes.push(Pass { gu, down: ws[ws.len() - 1], emap: Some(EMap { map, pass: EPass::Cold }) });
                     }
-                    // Router: 128 rows is too few GEMM tiles to fill the GPU, and its weights
-                    // (1 MB) stay in L2, so it is a batched GEMV on both paths.
-                    let r = router;
-                    ops.gemv_ex(rec, ar, r.q, r.range(), src, xin, logits, None, r.n, r.k, t, 1, false)?;
-                    rec.barrier();
-                    ops.moe_route(rec, ar, logits, ids, wts, t, c.n_expert, k, true)?;
-                    rec.barrier();
-                    if gemm {
-                        ops.moe_group(rec, ar, ids, grp, slots, c.n_expert)?;
+                    // The FFN runs over sub-chunks of at most MOE_CHUNK rows, so the MoE scratch
+                    // (slots × expert FFN, slots × dim) is sized for that, not for the whole
+                    // chunk; a layer's cold experts are still copied once per chunk.
+                    let row = |b: BufferRange, r0: u32, n: u32| BufferRange { offset: b.offset + r0 as u64 * c.dim as u64 * f, range: n as u64 * c.dim as u64 * f, ..b };
+                    let mut copies = Some(copies);
+                    let mut r0 = 0;
+                    while r0 < t {
+                        let n = moe_chunk().min(t - r0);
+                        let slots = n * k;
+                        let (src, xs) = (row(src, r0, n), row(x, r0, n));
+                        let logits = s.router_logits.slice(0, n as u64 * c.n_expert as u64 * f);
+                        let ids = s.expert_ids.slice(0, slots as u64 * 4);
+                        let wts = s.expert_w.slice(0, slots as u64 * 4);
+                        let grp = s.groups.slice(0, moe_group_words(slots, c.n_expert) * 4);
+                        // Router: 128 rows is too few GEMM tiles to fill the GPU, and its
+                        // weights (1 MB) stay in L2, so it is a batched GEMV on both paths.
+                        let r = router;
+                        ops.gemv_ex(rec, ar, r.q, r.range(), src, xin, logits, None, r.n, r.k, n, 1, false)?;
                         rec.barrier();
-                    }
-                    if let Some(cap) = cap {
-                        let len = slots as u64 * 4;
-                        rec.copy(ids, cap.ids.slice(li as u64 * mb * k as u64 * 4, len), len);
-                    }
-                    if let (Some(log), true) = (&self.route_ids, l.cold.is_some()) {
-                        let len = slots as u64 * 4;
-                        rec.copy(ids, log.slice(li as u64 * mb * k as u64 * 4, len), len);
-                    }
-                    if !copies.is_empty() {
-                        match stream.as_deref_mut() {
+                        ops.moe_route(rec, ar, logits, ids, wts, n, c.n_expert, k, true)?;
+                        rec.barrier();
+                        if gemm {
+                            ops.moe_group(rec, ar, ids, grp, slots, c.n_expert)?;
+                            rec.barrier();
+                        }
+                        let id_at = (li as u64 * mb + r0 as u64) * k as u64 * 4;
+                        if let Some(cap) = cap {
+                            let len = slots as u64 * 4;
+                            rec.copy(ids, cap.ids.slice(id_at, len), len);
+                        }
+                        if let (Some(log), true) = (&self.route_ids, l.cold.is_some()) {
+                            let len = slots as u64 * 4;
+                            rec.copy(ids, log.slice(id_at, len), len);
+                        }
+                        match copies.take().filter(|c| !c.is_empty()) {
                             // M12: the copy runs on the transfer queue (submitted after
                             // recording); the compute stream splits here and the rest waits
                             // for it. Job i signals the copy timeline with pbase + i + 1.
-                            Some(st) => {
-                                let i = st.jobs.len() as u64;
-                                rec.split((st.csem, st.cbase + i + 1), (st.copy_sem, st.pbase + i + 1))?;
-                                st.jobs.push(copies);
-                            }
-                            None => {
-                                for (src, dst, len) in copies {
-                                    rec.copy(src, dst, len);
+                            Some(cp) => match stream.as_deref_mut() {
+                                Some(st) => {
+                                    let i = st.jobs.len() as u64;
+                                    rec.split((st.csem, st.cbase + i + 1), (st.copy_sem, st.pbase + i + 1))?;
+                                    st.jobs.push(cp);
                                 }
-                                rec.barrier();
-                            }
+                                None => {
+                                    for (src, dst, len) in cp {
+                                        rec.copy(src, dst, len);
+                                    }
+                                    rec.barrier();
+                                }
+                            },
+                            None => {}
+                        }
+                        let (dx, dxin) = ffn_in(rec, ar, &passes, src, xin, slots, c.expert_ffn, Some((ids, grp)), k)?;
+                        let y = s.expert_out.slice(0, slots as u64 * c.dim as u64 * f);
+                        for p in &passes {
+                            moe_lin(rec, ar, p.down, dx, dxin, y, ids, grp, slots, 1, p.emap)?;
+                        }
+                        rec.barrier();
+                        ops.moe_combine(rec, ar, xs, y, wts, n, c.dim, k)?;
+                        r0 += n;
+                        if r0 < t {
+                            rec.barrier(); // the next sub-chunk reuses the MoE scratch
                         }
                     }
-                    let (dx, dxin) = ffn_in(rec, ar, &passes, src, xin, slots, c.expert_ffn, Some((ids, grp)), k)?;
-                    let y = s.expert_out.slice(0, slots as u64 * c.dim as u64 * f);
-                    for p in &passes {
-                        moe_lin(rec, ar, p.down, dx, dxin, y, ids, grp, slots, 1, p.emap)?;
-                    }
-                    rec.barrier();
-                    ops.moe_combine(rec, ar, x, y, wts, t, c.dim, k)?;
                 }
             }
             rec.barrier();

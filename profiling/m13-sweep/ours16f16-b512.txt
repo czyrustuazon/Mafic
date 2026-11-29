@@ -1,0 +1,13 @@
+﻿
+[2026-11-29T02:59:48Z INFO  vulkan_llm_graph::model] residency: 25 of 128 experts per layer in pinned host memory (+4 
+spares; 3.70 GiB host, 14.08 GiB resident, 2 × 84.6 MiB slots)
+residency: 25 of 128 experts per layer cold (pinned host memory)
+|    PP |     TG |    B |   T_PP s | S_PP t/s |   T_TG s | S_TG t/s |      swaps |
+|-------|--------|------|----------|----------|----------|----------|------------|
+|   128 |    128 |    1 |    0.084 |   1525.3 |    0.936 |    136.7 |    94   31ms |
+|   128 |    128 |    8 |    0.367 |   2788.0 |    3.757 |    272.6 |   425  137ms |
+|   128 |    128 |   16 |    0.715 |   2864.8 |    6.420 |    319.0 |   261   86ms |
+|   128 |    128 |   32 |    1.440 |   2844.6 |    7.714 |    531.0 |   554  173ms |
+|   128 |    128 |   64 |    2.828 |   2896.6 |    9.948 |    823.5 |   794  240ms |
+
+

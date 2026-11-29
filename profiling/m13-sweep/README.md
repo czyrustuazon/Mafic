@@ -1,5 +1,38 @@
 # M13 sweep: Qwen3-Coder-30B-A3B Q4_K_M at a 16 GB cap (2026-11-29)
 
+## Current result (f16 KV + chunk-independent scratch)
+
+After the first sweep (below), three changes landed:
+- **f16 KV cache:** 1.5 GiB instead of 3 GiB at 64 sequences.
+- **Attention scratch sized to the path that uses it:** split-KV runs only on decode rows,
+  so 2048-token chunks no longer reserve 1.1 GB.
+- **2048-token default chunk.**
+
+Together they cut the cold experts per layer from 39–48 to 28 at the same peak (15.92 GiB).
+Logs: `ours16f16-mc2048.txt` (the defaults), plus `ours16f16-b{512,1024,2048}.txt` and
+`-mc1024` (MoE sub-chunk 512 / 1024: smaller is slower for prefill, same decode). llama.cpp
+columns are unchanged: the best config that fits under our peak.
+
+| B | decode ours | decode llama.cpp CUDA | ratio | prefill ours | prefill llama.cpp CUDA | ratio |
+|---|---|---|---|---|---|---|
+| 1 | **134** | 95 | 1.41× | **1446** | 148 | 9.8× |
+| 8 | **269** | 225 | 1.20× | **3983** | 1727 | 2.31× |
+| 16 | **314** | 282 | 1.11× | **4811** | 2756 | 1.75× |
+| 32 | **518** | 147 | 3.5× | **4855** | 3246 | 1.50× |
+| 64 | **797** | 237 | 3.4× | **4926** | 3364 | 1.46× |
+| best over B | **807** | 282 | **2.9×** | **4926** | 3364 | **1.46×** |
+
+A single 491-token prompt (`vulkan-llm-run --bench 5`, ctx 4096, 18 cold) runs at
+**3298 tok/s** (llama.cpp pp512 ≈ 1670 even at ncmoe 10, which doesn't fit), and decode right
+after it at 165 tok/s.
+
+We now win every row, including B=8–16 decode, which was a tie. Prefill is ≥ 1.5× except at
+B=64 (1.46×). The original sweep follows.
+
+---
+
+## First sweep (f32 KV, 512-row scratch)
+
 RTX 4090, i9-14900KF (8P + 16E), PCIe 4.0 x16, Windows. Every run uses
 `llama-batched-bench`-style settings: npp 128, ntg 128, B = 1/8/16/32/64, and a context
 sized for 64 sequences (llama.cpp `-c 16640`; ours 64 × 257 rows).

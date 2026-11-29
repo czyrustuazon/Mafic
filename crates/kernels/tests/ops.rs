@@ -234,20 +234,30 @@ fn attention_causal_gqa() {
         (8, 2, 64, &[10, 200, 37], &multi),
     ];
     for (h, hkv, d, positions, bases) in cases {
-        attention_case(&ctx, &sub, &ops, h, hkv, d, positions, bases);
+        attention_case(&ctx, &sub, &ops, h, hkv, d, positions, bases, false);
+    }
+    // The same cases over an f16 cache (M13): the reference uses the f16-rounded K/V.
+    let mut ops16 = Ops::new(&ctx, GemvConfigs::default()).unwrap();
+    if ops16.enable_kv_f16().is_err() {
+        return;
+    }
+    for (h, hkv, d, positions, bases) in cases {
+        attention_case(&ctx, &sub, &ops16, h, hkv, d, positions, bases, true);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn attention_case(ctx: &DeviceContext, sub: &Submitter, ops: &Ops, h: usize, hkv: usize, d: usize, positions: &[u32], bases: &[u32]) {
+fn attention_case(ctx: &DeviceContext, sub: &Submitter, ops: &Ops, h: usize, hkv: usize, d: usize, positions: &[u32], bases: &[u32], f16: bool) {
     let (t, ctx_len) = (positions.len(), 300usize);
     let rows = ctx_len * 3; // room for 3 sequences
     let q = test_values(t * h * d, 11);
-    let kc = test_values(rows * hkv * d, 12);
-    let vc = test_values(rows * hkv * d, 13);
+    let r16 = |v: f32| if f16 { f16_to_f32(f32_to_f16(v)) } else { v };
+    let kc: Vec<f32> = test_values(rows * hkv * d, 12).into_iter().map(r16).collect();
+    let vc: Vec<f32> = test_values(rows * hkv * d, 13).into_iter().map(r16).collect();
     let qb = upload_f32(ctx, sub, &q).unwrap();
-    let kb = upload_f32(ctx, sub, &kc).unwrap();
-    let vb = upload_f32(ctx, sub, &vc).unwrap();
+    let kv_up = |v: &[f32]| if f16 { upload(ctx, sub, bytemuck::cast_slice(&v.iter().map(|&x| f32_to_f16(x)).collect::<Vec<u16>>())).unwrap() } else { upload_f32(ctx, sub, v).unwrap() };
+    let kb = kv_up(&kc);
+    let vb = kv_up(&vc);
     let out = zeros(ctx, sub, t * h * d).unwrap();
     let scratch = Ops::attention_scratch_floats(t as u32, h as u32, d as u32, ctx_len as u32);
     let scores = zeros(ctx, sub, scratch as usize).unwrap();
@@ -283,7 +293,7 @@ fn attention_case(ctx: &DeviceContext, sub: &Submitter, ops: &Ops, h: usize, hkv
             }
         }
     }
-    assert_close(&read_f32(sub, &out), &want, 1e-4, 1e-5, &format!("attention h={h} hkv={hkv} d={d}"));
+    assert_close(&read_f32(sub, &out), &want, 1e-4, 1e-5, &format!("attention h={h} hkv={hkv} d={d} f16={f16}"));
 }
 
 #[test]
@@ -640,6 +650,37 @@ fn moe_expert_map_two_passes() {
                 g(rec, ar, coldb.whole(), got.whole(), coldm)
             });
             assert_eq!(read_f32(&sub, &got), read_f32(&sub, &want), "gemm mapped {} scalar={scalar}", q.label());
+        }
+    }
+}
+
+/// M13 f16 KV cache: the KV store writes each value rounded to f16 at its row.
+#[test]
+fn kv_store_f16() {
+    let Some(Env { ctx }) = env() else { return };
+    let sub = Submitter::new(&ctx).unwrap();
+    let mut ops = Ops::new(&ctx, GemvConfigs::default()).unwrap();
+    if ops.enable_kv_f16().is_err() {
+        return;
+    }
+    assert_eq!(ops.kv_bytes(), 2);
+    let (t, width, rows) = (3usize, 1024usize, 20usize);
+    let k = test_values(t * width, 21);
+    let v = test_values(t * width, 22);
+    let positions = [7u32, 2, 9];
+    let bases = [0u32, 10, 0];
+    let (kb, vb) = (upload_f32(&ctx, &sub, &k).unwrap(), upload_f32(&ctx, &sub, &v).unwrap());
+    let pb = upload_u32(&ctx, &sub, &positions).unwrap();
+    let bb = upload_u32(&ctx, &sub, &bases).unwrap();
+    let kc = upload(&ctx, &sub, &vec![0u8; rows * width * 2]).unwrap();
+    let vc = upload(&ctx, &sub, &vec![0u8; rows * width * 2]).unwrap();
+    run(&ctx, |rec, ar| ops.kv_store(rec, ar, kb.whole(), vb.whole(), kc.whole(), vc.whole(), pb.whole(), bb.whole(), t as u32, width as u32));
+    for (src, buf) in [(&k, &kc), (&v, &vc)] {
+        let got: Vec<u16> = bytemuck::cast_slice(&sub.download(buf).unwrap()).to_vec();
+        for (ti, &p) in positions.iter().enumerate() {
+            for i in 0..width {
+                assert_eq!(got[(bases[ti] + p) as usize * width + i], f32_to_f16(src[ti * width + i]), "kv_store_f16 t={ti} i={i}");
+            }
         }
     }
 }

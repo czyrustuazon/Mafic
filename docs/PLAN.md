@@ -316,7 +316,7 @@ Copy to issues or `.task.md` as you go.
 - [x] M11 block residency (2026-11-28: ResidencyPlan streams 9 expert layers from pinned host memory; 30B runs at a 16 GB cap)
 - [x] M12 copy/compute overlap (2026-11-28: transfer-queue copies + timeline semaphores, evenly spread streamed layers; 30B prefill at 16 GB 1196 → 2984 tok/s)
 - [x] Multi-sequence batched decode (2026-11-28: n_seq KV regions, prefill_multi / decode_batch, vulkan-llm-batched)
-- [ ] M13 wedge benchmark (multi-sequence decode ✓; per-expert residency ✓; **llama.cpp sweep ✓ 2026-11-29**, [profiling/m13-sweep](../profiling/m13-sweep/README.md): at a matched 16 GB peak we beat the best fitting llama.cpp config everywhere except a decode tie at B=8–16; **decode target met** (best over B 620 vs 282 = 2.2×); **prefill ≥ 1.5× met for single prompts and B ≤ 8, but only 1.28–1.34× at B ≥ 16** against llama.cpp ub 2048. Open: f16 KV + per-call chunk size, then re-measure)
+- [ ] M13 wedge benchmark (multi-sequence decode ✓; per-expert residency ✓; llama.cpp sweep ✓; **f16 KV + 2048-token chunks ✓ 2026-11-29**, [profiling/m13-sweep](../profiling/m13-sweep/README.md): at a matched 16 GB peak we beat the best fitting llama.cpp CUDA config in every row: decode 1.11–3.5× (best over B 2.9×, target ≥ 1.3× met), prefill 9.8 / 2.31 / 1.75 / 1.50 / **1.46×** at B=1/8/16/32/64 (≥ 1.5× target met except B=64). Open: decide whether that closes M13)
 - [ ] M14–M16 Serve + reproduce + AMD
 - [ ] M17 GenAI baselines + napkin models → targets locked per modality
 - [ ] M18 op set v2 (conv, norms, non-causal flash attention, BF16/FP8)

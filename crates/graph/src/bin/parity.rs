@@ -195,7 +195,8 @@ fn main() -> Result<()> {
         ctx.memory.set_budget(b)?;
     }
     let profiles = KernelProfiles::load_for(&ctx)?;
-    let scfg = SessionConfig { ctx_len: 2048, n_seq: 1, max_batch: 512, coopmat };
+    // --no-coopmat is the exact FP32 path: f32 KV cache too.
+    let scfg = SessionConfig { ctx_len: 2048, n_seq: 1, max_batch: 512, coopmat, kv_f16: coopmat };
     let model = Model::load(&ctx, &gguf, Session::vram_estimate(&vulkan_llm_graph::ModelConfig::from_gguf(&gguf)?, &scfg))?;
     let c = model.cfg.clone();
     let mut sess = Session::new(&ctx, &model, &profiles, scfg)?;

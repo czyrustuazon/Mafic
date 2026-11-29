@@ -159,6 +159,8 @@ pub struct Ops<'a> {
     /// cooperative matrices; used instead of `gemm_q` for dense and grouped.
     gemm_cm: Option<[[Pipeline<'a>; 2]; 3]>,
     moe_group: Pipeline<'a>,
+    /// KV kernels use an f16 cache ([`Ops::enable_kv_f16`]).
+    kv_f16: bool,
 }
 
 fn qi(q: QType) -> usize {
@@ -254,6 +256,7 @@ impl<'a> Ops<'a> {
                 None
             },
             moe_group: pipeline(ctx, "moe_group", 2, 16, &[], false, 1024)?,
+            kv_f16: false,
         })
     }
 
@@ -414,11 +417,38 @@ impl<'a> Ops<'a> {
         rec.dispatch(&self.rope, set, [tokens * heads, 1, 1], &push(&[heads, head_dim]))
     }
 
-    /// Floats of `scores` scratch that [`Self::attention`] needs.
+    /// Floats of `scores` scratch that [`Self::attention`] needs for any call of up to
+    /// `tokens` rows (upper bound over its paths).
     pub fn attention_scratch_floats(tokens: u32, heads: u32, head_dim: u32, ctx_len: u32) -> u64 {
         let naive = tokens as u64 * heads as u64 * ctx_len as u64;
         let split = tokens as u64 * heads as u64 * ATTN_SPLITS as u64 * (head_dim as u64 + 2);
         naive.max(split)
+    }
+
+    /// Floats of `scores` scratch one [`Self::attention`] call needs on the path it takes
+    /// (the query-block prefill kernel needs none).
+    pub fn attention_scratch_need(tokens: u32, heads: u32, kv_heads: u32, head_dim: u32, ctx_len: u32, single_seq: bool) -> u64 {
+        if head_dim == 128 && single_seq && tokens >= ATTN_PREFILL_MIN {
+            0
+        } else if head_dim == 128 && heads / kv_heads <= 8 {
+            tokens as u64 * heads as u64 * ATTN_SPLITS as u64 * (head_dim as u64 + 2)
+        } else {
+            tokens as u64 * heads as u64 * ctx_len as u64
+        }
+    }
+
+    /// Scratch for a session whose calls have at most `max_batch` rows over `n_seq`
+    /// sequences, when attention is called either over rows that are each their own
+    /// sequence (≤ n_seq rows) or per sequence run (single_seq; split-KV only below
+    /// ATTN_PREFILL_MIN rows). With head_dim 128 that is far less than
+    /// [`Self::attention_scratch_floats`] of `max_batch` (1.1 GB at 2048 rows for Qwen3).
+    pub fn attention_scratch_session(max_batch: u32, n_seq: u32, heads: u32, kv_heads: u32, head_dim: u32, ctx_len: u32) -> u64 {
+        if head_dim == 128 && heads / kv_heads <= 8 {
+            let rows = max_batch.min(n_seq.max(ATTN_PREFILL_MIN - 1));
+            Self::attention_scratch_need(rows, heads, kv_heads, head_dim, ctx_len, false)
+        } else {
+            Self::attention_scratch_floats(max_batch, heads, head_dim, ctx_len)
+        }
     }
 
     /// Causal GQA attention for `tokens` queries at `positions` (u32 each). Token t attends to
@@ -449,7 +479,7 @@ impl<'a> Ops<'a> {
         ensure!(head_dim <= 256, "attention: head_dim {head_dim} > 256");
         ensure!(heads % kv_heads == 0, "attention: heads {heads} not a multiple of kv_heads {kv_heads}");
 
-        let need = Self::attention_scratch_floats(tokens, heads, head_dim, ctx_len) * 4;
+        let need = Self::attention_scratch_need(tokens, heads, kv_heads, head_dim, ctx_len, single_seq) * 4;
         ensure!(scores.range >= need, "attention: scores scratch {} B < {need} B", scores.range);
         let scale = 1.0 / (head_dim as f32).sqrt();
         if head_dim == 128 && single_seq && tokens >= ATTN_PREFILL_MIN {
@@ -665,6 +695,26 @@ impl<'a> Ops<'a> {
     /// Rows per grouped-GEMM tile (the tile list from moe_group must match the GEMM used).
     fn grouped_bm(&self) -> u32 {
         if self.gemm_cm.is_some() { GEMM_CM_GROUPED.bm } else { GEMM_Q_GROUPED.bm }
+    }
+
+    /// Switch the KV-cache kernels (KV store, fused QK-norm/RoPE/store, every attention) to
+    /// an **f16** cache: callers then size KV buffers at 2 bytes per element
+    /// ([`Self::kv_bytes`]). Values are rounded to f16 when stored; all math stays f32.
+    pub fn enable_kv_f16(&mut self) -> Result<()> {
+        let ctx = self.ctx;
+        ensure!(ctx.storage_f16, "f16 KV cache needs storageBuffer16BitAccess + shaderFloat16");
+        self.attention = pipeline(ctx, "attention_f16", 7, 20, &[(0, ROW_WG)], true, ROW_WG)?;
+        self.attn_split = pipeline(ctx, "attn_split_f16", 6, 16, &[], true, 128)?;
+        self.attn_prefill = pipeline(ctx, "attn_prefill_f16", 6, 16, &[], false, 128)?;
+        self.kv_store = pipeline(ctx, "kv_store_f16", 6, 4, &[(0, EW_WG)], false, EW_WG)?;
+        self.qk_norm_rope = pipeline(ctx, "qk_norm_rope_f16", 10, 16, &[], true, 64)?;
+        self.kv_f16 = true;
+        Ok(())
+    }
+
+    /// Bytes per KV-cache element (4, or 2 after [`Self::enable_kv_f16`]).
+    pub fn kv_bytes(&self) -> u64 {
+        if self.kv_f16 { 2 } else { 4 }
     }
 
     /// Use the scalar FP32 prefill GEMM even on tensor-core devices (tests, A/B).
