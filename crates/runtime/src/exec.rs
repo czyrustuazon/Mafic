@@ -654,6 +654,11 @@ impl<'a> Timeline<'a> {
         };
         Ok(())
     }
+
+    /// The value the semaphore has reached (non-blocking).
+    pub fn reached(&self) -> Result<u64> {
+        Ok(unsafe { self.ctx.device.get_semaphore_counter_value(self.sem)? })
+    }
 }
 
 impl Drop for Timeline<'_> {
@@ -671,8 +676,9 @@ pub struct CopyQueue<'a> {
     ctx: &'a DeviceContext,
     queue: vk::Queue,
     pool: vk::CommandPool,
-    cmds: Vec<vk::CommandBuffer>,
-    next: usize,
+    /// Command buffers and the timeline value each one's last submission signals (reusable
+    /// once the timeline reached it).
+    cmds: Vec<(vk::CommandBuffer, u64)>,
     pub timeline: Timeline<'a>,
 }
 
@@ -688,34 +694,38 @@ impl<'a> CopyQueue<'a> {
                 None,
             )?
         };
-        Ok(Some(Self { ctx, queue: t.queue, pool, cmds: Vec::new(), next: 0, timeline: Timeline::new(ctx)? }))
+        Ok(Some(Self { ctx, queue: t.queue, pool, cmds: Vec::new(), timeline: Timeline::new(ctx)? }))
     }
 
-    /// Start a new round of submissions: waits until every earlier copy finished, so their
-    /// command buffers can be reused.
-    pub fn begin(&mut self) -> Result<()> {
-        self.timeline.wait(self.timeline.value)?;
-        self.next = 0;
-        Ok(())
+    /// Whether every submitted copy has finished (non-blocking).
+    pub fn idle(&self) -> Result<bool> {
+        Ok(self.timeline.reached()? >= self.timeline.value)
     }
 
     /// Copy `regions` (src, dst, bytes) after `wait` (another queue's timeline value);
-    /// returns the value this queue's timeline reaches when the copies are done.
+    /// returns the value this queue's timeline reaches when the copies are done. Never
+    /// blocks: copies still in flight keep their command buffers and a new one is allocated
+    /// when none is free (M13 async expert swaps overlap later forward calls).
     pub fn submit(&mut self, regions: &[(BufferRange, BufferRange, u64)], wait: Option<(vk::Semaphore, u64)>) -> Result<u64> {
         let device = &self.ctx.device;
-        if self.next == self.cmds.len() {
-            let cb = unsafe {
-                device.allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(self.pool)
-                        .level(vk::CommandBufferLevel::PRIMARY)
-                        .command_buffer_count(1),
-                )?[0]
-            };
-            self.cmds.push(cb);
-        }
-        let cmd = self.cmds[self.next];
-        self.next += 1;
+        let reached = self.timeline.reached()?;
+        let idx = match self.cmds.iter().position(|&(_, v)| v <= reached) {
+            Some(i) => i,
+            None => {
+                let cb = unsafe {
+                    device.allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(self.pool)
+                            .level(vk::CommandBufferLevel::PRIMARY)
+                            .command_buffer_count(1),
+                    )?[0]
+                };
+                self.cmds.push((cb, 0));
+                self.cmds.len() - 1
+            }
+        };
+        let cmd = self.cmds[idx].0;
+        self.cmds[idx].1 = self.timeline.value + 1;
         unsafe {
             device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
             device.begin_command_buffer(

@@ -1,8 +1,13 @@
 #version 460
 // Q4_K batched GEMV (same interface as gemv_q.glsl: bindings W, X, Y, Ids, G; push n, k,
-// x_div, use_ids, accumulate, xmode, eps; spec WG_SIZE, ROWS = rows per subgroup).
+// x_div, use_ids, accumulate, xmode, eps, use_map, cols, grouped; spec WG_SIZE, ROWS = rows
+// per subgroup, NCOL = columns per workgroup).
 //
-//   for each column c (gl_WorkGroupID.y):   y[c, :] (+)= W[e(c)] · x[c / x_div, :]
+//   for each column c:   y[c, :] (+)= W[e(c)] · x[c / x_div, :]
+//
+// NCOL > 1 (batched decode): a workgroup computes up to NCOL columns (consecutive, or the
+// slots of one expert's tile), reading each weight block once (gemv_cols.glsl). Per (row,
+// column) the arithmetic is the same as NCOL = 1.
 //
 // Work split: one *item* = one 64-value chunk j of one 256-value block (32 bytes of qs,
 // low nibbles → sub-block 2j, high nibbles → 2j+1). A row has nb·4 items; TPR lanes share a
@@ -23,6 +28,7 @@
 
 layout(constant_id = 0) const uint WG_SIZE = 128;
 layout(constant_id = 1) const uint ROWS = 1;
+layout(constant_id = 2) const uint NCOL = 1; // columns per workgroup (gemv_cols.glsl)
 layout(local_size_x_id = 0) in;
 
 layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };
@@ -40,11 +46,14 @@ layout(push_constant) uniform Push {
     uint accumulate; // y += W·x instead of y = W·x (fused residual add)
     uint xmode;      // XIN_*
     float eps;       // XIN_RMSNORM
-    uint use_map;    // emap.glsl pass (with use_ids)
+    uint use_map;    // emap.glsl pass (with use_ids or grouped)
+    uint cols;       // columns (dense) or slots (grouped)
+    uint grouped;    // 0, or E: Ids holds moe_group's output (tiles of NCOL slots)
 };
 
 #include "gemv_xin.glsl"
 #include "emap.glsl"
+#include "gemv_cols.glsl"
 
 // x values i4·4 .. i4·4+3 of the logical input row (k floats) under `xmode`.
 vec4 load_x(uint base4, uint i4, inout float ssq) {
@@ -76,19 +85,18 @@ void scale_min(uvec3 s, uint j, out float sc, out float mn) {
     }
 }
 
-// x is staged through shared memory in chunks of XCHUNK values (8 blocks): the workgroup
-// loads each x value once from L2, applying the input transform (norm weight / SwiGLU)
-// once, and every row in the workgroup reads it from shared memory.
+// x is staged through shared memory in chunks of XCHUNK values (8 blocks) per column: the
+// workgroup loads each x value once from L2, applying the input transform (norm weight /
+// SwiGLU) once, and every row in the workgroup reads it from shared memory.
 const uint XCHUNK = 2048;
-shared vec4 xs[XCHUNK / 4u];
-shared float red[32];
+shared vec4 xs[NCOL * (XCHUNK / 4u)];
+shared float red[NCOL * 32];
 
 uint lowbit(uint v) {
     return v & (~v + 1u);
 }
 
 void main() {
-    const uint c = gl_WorkGroupID.y;
     const uint nb = k / 256u;
     // Items per chunk: 32 for full chunks, fewer for a short last chunk. tpr must divide
     // both so the lane → row assignment is the same in every chunk.
@@ -101,86 +109,112 @@ void main() {
     const uint t = lane % tpr;
     const uint tid = gl_LocalInvocationID.x;
     uint expert = 0u;
-    if (use_ids != 0u && !emap_lookup(ids[c], expert)) {
-        return; // the other residency pass owns this column (uniform)
+    uint colv[NCOL];
+    uint nc = 0u;
+    if (!gemv_columns(expert, colv, nc)) {
+        return; // no columns, or the other residency pass owns them (uniform)
     }
     // XIN_SWIGLU reads [gate | up] rows of 2k floats.
-    const uint xbase4 = (c / x_div) * (xmode == XIN_SWIGLU ? k / 2u : k / 4u);
+    const uint rowlen4 = xmode == XIN_SWIGLU ? k / 2u : k / 4u;
     const uint row_base = (gl_WorkGroupID.x * (WG_SIZE / 32u) + gl_SubgroupID) * ROWS;
+    const uint XQ = XCHUNK / 4u; // vec4s per column in xs
 
     // This lane's rows: row_base + sub + rsg·i for i < ROWS while sub + rsg·i < ROWS.
-    float acc[ROWS];
-    for (uint i = 0; i < ROWS; ++i) {
+    float acc[ROWS * NCOL];
+    for (uint i = 0; i < ROWS * NCOL; ++i) {
         acc[i] = 0.0;
     }
-    float ssq = 0.0; // XIN_RMSNORM: Σx² over the values this thread staged
+    float ssq[NCOL]; // XIN_RMSNORM: Σx² over the values this thread staged, per column
+    for (uint j = 0; j < NCOL; ++j) {
+        ssq[j] = 0.0;
+    }
     for (uint k0 = 0; k0 < k; k0 += XCHUNK) {
         const uint kc4 = min(XCHUNK, k - k0) / 4u;
         barrier(); // the previous chunk's readers are done
-        for (uint i4 = tid; i4 < kc4; i4 += WG_SIZE) {
-            xs[i4] = load_x(xbase4, k0 / 4u + i4, ssq);
+        for (uint j = 0; j < NCOL; ++j) {
+            if (j < nc) {
+                const uint xbase4 = (colv[j] / x_div) * rowlen4;
+                for (uint i4 = tid; i4 < kc4; i4 += WG_SIZE) {
+                    xs[j * XQ + i4] = load_x(xbase4, k0 / 4u + i4, ssq[j]);
+                }
+            }
         }
         barrier();
         const uint items = kc4 / 16u; // 64-value chunks
         const uint b0 = k0 / 256u;
         for (uint it = t; it < items; it += tpr) {
-            const uint b = it >> 2, j = it & 3u;
-            const uint xi = b * 64u + j * 16u;
-            vec4 xl[8], xh[8];
-            float xlo = 0.0, xhi = 0.0;
-            for (uint w = 0; w < 8u; ++w) {
-                xl[w] = xs[xi + w];
-                xh[w] = xs[xi + 8u + w];
-                xlo += dot(xl[w], vec4(1.0));
-                xhi += dot(xh[w], vec4(1.0));
-            }
-            for (uint i = 0; i < ROWS; ++i) {
-                const uint rs = sub + rsg * i;
-                const uint row = row_base + rs;
-                if (rs < ROWS && row < n) {
-                    const uint blk = ((expert * n + row) * nb + b0 + b) * 9u;
-                    const uvec4 hd = w4[blk];
-                    const uvec4 qa = w4[blk + 1u + 2u * j];
-                    const uvec4 qb = w4[blk + 2u + 2u * j];
-                    const vec2 dm = unpackHalf2x16(hd.x);
-                    float sc0, mn0, sc1, mn1;
-                    scale_min(hd.yzw, 2u * j, sc0, mn0);
-                    scale_min(hd.yzw, 2u * j + 1u, sc1, mn1);
-                    float slo = 0.0, shi = 0.0;
+            const uint b = it >> 2, jq = it & 3u;
+            // Columns outer: a column's 64 x values sit in registers while every row of the
+            // lane uses them; the weights are re-read per column from L1.
+            for (uint j = 0; j < NCOL; ++j) {
+                if (j < nc) {
+                    const uint xi = j * XQ + b * 64u + jq * 16u;
+                    vec4 xl[8], xh[8];
+                    float xlo = 0.0, xhi = 0.0;
                     for (uint w = 0; w < 8u; ++w) {
-                        const uint qw = w < 4u ? qa[w] : qb[w - 4u];
-                        slo += dot(vec4(qw & 0xFu, (qw >> 8) & 0xFu, (qw >> 16) & 0xFu, (qw >> 24) & 0xFu), xl[w]);
-                        shi += dot(vec4((qw >> 4) & 0xFu, (qw >> 12) & 0xFu, (qw >> 20) & 0xFu, qw >> 28), xh[w]);
+                        xl[w] = xs[xi + w];
+                        xh[w] = xs[xi + 8u + w];
+                        xlo += dot(xl[w], vec4(1.0));
+                        xhi += dot(xh[w], vec4(1.0));
                     }
-                    acc[i] += dm.x * (sc0 * slo + sc1 * shi) - dm.y * (mn0 * xlo + mn1 * xhi);
+                    for (uint i = 0; i < ROWS; ++i) {
+                        const uint rs = sub + rsg * i;
+                        const uint row = row_base + rs;
+                        if (rs < ROWS && row < n) {
+                            const uint blk = ((expert * n + row) * nb + b0 + b) * 9u;
+                            const uvec4 hd = w4[blk];
+                            const uvec4 qa = w4[blk + 1u + 2u * jq];
+                            const uvec4 qb = w4[blk + 2u + 2u * jq];
+                            const vec2 dm = unpackHalf2x16(hd.x);
+                            float sc0, mn0, sc1, mn1;
+                            scale_min(hd.yzw, 2u * jq, sc0, mn0);
+                            scale_min(hd.yzw, 2u * jq + 1u, sc1, mn1);
+                            float slo = 0.0, shi = 0.0;
+                            for (uint w = 0; w < 8u; ++w) {
+                                const uint qw = w < 4u ? qa[w] : qb[w - 4u];
+                                slo += dot(vec4(qw & 0xFu, (qw >> 8) & 0xFu, (qw >> 16) & 0xFu, (qw >> 24) & 0xFu), xl[w]);
+                                shi += dot(vec4((qw >> 4) & 0xFu, (qw >> 12) & 0xFu, (qw >> 20) & 0xFu, qw >> 28), xh[w]);
+                            }
+                            acc[i * NCOL + j] += dm.x * (sc0 * slo + sc1 * shi) - dm.y * (mn0 * xlo + mn1 * xhi);
+                        }
+                    }
                 }
             }
         }
     }
-    float r = 1.0;
+    float r[NCOL];
+    for (uint j = 0; j < NCOL; ++j) {
+        r[j] = 1.0;
+    }
     if (xmode == XIN_RMSNORM) {
         // Every x value was staged by exactly one thread of the workgroup.
-        const float s = subgroupAdd(ssq);
-        if (subgroupElect()) {
-            red[gl_SubgroupID] = s;
+        for (uint j = 0; j < NCOL; ++j) {
+            const float s = subgroupAdd(ssq[j]);
+            if (subgroupElect()) {
+                red[j * 32u + gl_SubgroupID] = s;
+            }
         }
         barrier();
-        float tot = 0.0;
-        for (uint i = 0; i < gl_NumSubgroups; ++i) {
-            tot += red[i];
+        for (uint j = 0; j < NCOL; ++j) {
+            float tot = 0.0;
+            for (uint i = 0; i < gl_NumSubgroups; ++i) {
+                tot += red[j * 32u + i];
+            }
+            r[j] = inversesqrt(tot / float(k) + eps);
         }
-        r = inversesqrt(tot / float(k) + eps);
     }
     // Reduce each row over its tpr lanes (uniform loops: every lane participates).
     for (uint i = 0; i < ROWS; ++i) {
-        float s = acc[i];
-        for (uint off = tpr >> 1; off > 0u; off >>= 1) {
-            s += subgroupShuffleXor(s, off);
-        }
-        const uint rs = sub + rsg * i;
-        if (t == 0u && rs < ROWS && row_base + rs < n) {
-            const uint yi = c * n + row_base + rs;
-            y[yi] = accumulate != 0u ? y[yi] + s * r : s * r;
+        for (uint j = 0; j < NCOL; ++j) {
+            float s = acc[i * NCOL + j];
+            for (uint off = tpr >> 1; off > 0u; off >>= 1) {
+                s += subgroupShuffleXor(s, off);
+            }
+            const uint rs = sub + rsg * i;
+            if (t == 0u && rs < ROWS && row_base + rs < n && j < nc) {
+                const uint yi = colv[j] * n + row_base + rs;
+                y[yi] = accumulate != 0u ? y[yi] + s * r[j] : s * r[j];
+            }
         }
     }
 }

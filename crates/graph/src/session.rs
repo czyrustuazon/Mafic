@@ -152,7 +152,35 @@ struct LayerRes {
     score: Vec<f32>,
 }
 
-/// Swap statistics since the session started.
+/// M13: one expert swap in layer `li`: cold expert `e` (host entry `h`) is promoted into
+/// pool entry `p`, whose owner `v` is demoted to host entry `spare`.
+#[derive(Debug, Clone, Copy)]
+struct Swap {
+    li: usize,
+    e: u32,
+    v: u32,
+    p: u32,
+    h: u32,
+    spare: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SwapStage {
+    /// Victims being copied to their spare host entries.
+    Evicting,
+    /// Promoted experts being copied into the freed pool entries.
+    Filling,
+}
+
+/// A swap batch in flight: its stage and the copy timeline value that completes it.
+struct PendingSwaps {
+    swaps: Vec<Swap>,
+    stage: SwapStage,
+    value: u64,
+}
+
+/// Swap statistics since the session started (`swap_ms`: host time spent on swaps,
+/// including waits; `swaps` counts completed swaps).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ResidencyStats {
     pub swaps: u64,
@@ -178,6 +206,10 @@ pub struct Session<'a, 'm> {
     /// M13: per layer, the placement of its experts (None: all resident).
     res: Vec<Option<LayerRes>>,
     pub res_stats: ResidencyStats,
+    /// M13: the swap batch in flight (async swaps).
+    pending: Option<PendingSwaps>,
+    /// Unlimited swap batches left in the settle after a prefill (0: per-call cap).
+    settling: usize,
     /// Next position to fill in sequence 0 (single-sequence API).
     pub pos: u32,
     seq_pos: Vec<u32>,
@@ -218,6 +250,23 @@ const SCORE_DECAY: f32 = 0.9;
 const SWAP_MARGIN: f32 = 1.0;
 /// Rebalance rounds after a prefill (each round swaps up to the spares of every layer).
 const SETTLE_ROUNDS: usize = 16;
+
+/// Prefills of at least this many sequences settle the pools asynchronously, during the
+/// following decode steps; smaller ones settle before returning. A settle batch takes
+/// ~30 ms of copies per stage: a B ≥ 8 decode step (≥ 30 ms) hides one stage per step, but a
+/// B=1 step (~7 ms) would run several dozen steps on unsettled pools (30B at 16 GB, B=1: TG
+/// 137 → 125). Async from B=8: PP 3785 → 4430, B=32 4612 → 5010, TG unchanged.
+const ASYNC_SETTLE_MIN_SEQS: usize = 8;
+
+/// Whether a prefill of `seqs` sequences settles synchronously. VULKAN_LLM_SYNC_SETTLE=1 / 0
+/// forces sync / async.
+fn sync_settle(seqs: usize) -> bool {
+    match std::env::var("VULKAN_LLM_SYNC_SETTLE").ok().as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => seqs < ASYNC_SETTLE_MIN_SEQS,
+    }
+}
 
 fn promote_per_call() -> usize {
     std::env::var("VULKAN_LLM_PROMOTE").ok().and_then(|v| v.parse().ok()).unwrap_or(PROMOTE_PER_CALL)
@@ -349,6 +398,8 @@ impl<'a, 'm> Session<'a, 'm> {
             csem: Timeline::new(ctx)?,
             res,
             res_stats: ResidencyStats::default(),
+            pending: None,
+            settling: 0,
             pos: 0,
             seq_pos: vec![0; n_seq],
             last_gpu_ns: None,
@@ -433,9 +484,9 @@ impl<'a, 'm> Session<'a, 'm> {
         }
         self.last_gpu_ns = Some(gpu_ns);
         if tokens.len() as u32 >= copy_min_tokens() {
-            self.settle(SETTLE_ROUNDS)?;
+            self.settle(SETTLE_ROUNDS, sync_settle(1))?;
         } else {
-            self.rebalance(promote_per_call())?;
+            self.swap_step()?;
         }
         let t = Instant::now();
         let vocab = self.g.model.cfg.vocab as usize;
@@ -484,7 +535,7 @@ impl<'a, 'm> Session<'a, 'm> {
         }
         flush(self, &mut rows, &mut outs)?;
         self.last_gpu_ns = Some(gpu_ns);
-        self.settle(SETTLE_ROUNDS)?;
+        self.settle(SETTLE_ROUNDS, sync_settle(prompts.len()))?;
         Ok(next)
     }
 
@@ -499,7 +550,7 @@ impl<'a, 'm> Session<'a, 'm> {
         let gpu = self.run_chunk(rows, (0..rows.len() as u32).collect(), false)?;
         self.last_gpu_ns = Some(gpu);
         let next = self.g.next.as_slice::<u32>()[..rows.len()].to_vec();
-        self.rebalance(promote_per_call())?;
+        self.swap_step()?;
         Ok(next)
     }
 
@@ -513,7 +564,6 @@ impl<'a, 'm> Session<'a, 'm> {
         // M12: streamed expert layers copy on the transfer queue, overlapped with compute.
         let mut stream = match self.copyq.as_mut() {
             Some(q) if self.g.model.plan.cold > 0 => {
-                q.begin()?;
                 Some(StreamJobs { copy_sem: q.timeline.sem, pbase: q.timeline.value, csem: self.csem.sem, cbase: self.csem.value, jobs: Vec::new() })
             }
             _ => None,
@@ -560,13 +610,12 @@ impl<'a, 'm> Session<'a, 'm> {
         }
     }
 
-    /// M13: swap up to `budget` cold experts whose scores beat the weakest pool experts of
-    /// their layer (by more than SWAP_MARGIN) into the pool. Each swap moves the demoted
-    /// expert to a free host entry (D2H), then the promoted one into its pool entry (H2D),
-    /// and updates the maps. Synchronous: runs between forward calls. Returns swaps done.
-    fn rebalance(&mut self, budget: usize) -> Result<usize> {
+    /// M13: pick up to `budget` cold experts whose scores beat the weakest pool experts of
+    /// their layer (by more than SWAP_MARGIN), best gain first, and reserve a spare host
+    /// entry for each victim. Maps are unchanged until the copies land.
+    fn plan_swaps(&mut self, budget: usize) -> Vec<Swap> {
         if budget == 0 || self.g.emap.is_none() {
-            return Ok(0);
+            return Vec::new();
         }
         // Candidate pairs (gain, layer, cold expert, pool victim), best per layer first.
         let mut cand: Vec<(f32, usize, u32, u32)> = Vec::new();
@@ -584,77 +633,192 @@ impl<'a, 'm> Session<'a, 'm> {
                 cand.push((gain, li, e, v));
             }
         }
-        if cand.is_empty() {
-            return Ok(0);
-        }
         cand.sort_by(|a, b| b.0.total_cmp(&a.0));
         cand.truncate(budget);
-        let t0 = Instant::now();
+        cand.into_iter()
+            .map(|(_, li, e, v)| {
+                let r = self.res[li].as_mut().expect("resident state");
+                let spare = r.free.pop().expect("free host entry");
+                Swap { li, e, v, p: r.map[v as usize], h: r.map[e as usize] & !EMAP_COLD, spare }
+            })
+            .collect()
+    }
+
+    /// Copy regions of one stage of a swap batch: the victims' pool entries to their spare
+    /// host entries (evicting), or the promoted experts' host entries into the freed pool
+    /// entries (filling). Returns the regions and their bytes.
+    fn swap_regions(&self, swaps: &[Swap], stage: SwapStage) -> (Vec<(BufferRange, BufferRange, u64)>, u64) {
         let m = self.g.model;
-        let (mut d2h, mut h2d) = (Vec::new(), Vec::new());
-        let mut bytes = 0u64;
-        for &(_, li, e, v) in &cand {
-            let (l, r) = (&m.layers[li], self.res[li].as_mut().expect("resident state"));
+        let (mut out, mut bytes) = (Vec::new(), 0u64);
+        for s in swaps {
+            let l = &m.layers[s.li];
             let cl = l.cold.as_ref().expect("cold layer");
-            let pool = l.expert_weights();
-            let p = r.map[v as usize]; // victim's pool index
-            let h = r.map[e as usize] & !EMAP_COLD; // promoted expert's host entry
-            let spare = r.free.pop().expect("free host entry");
-            for (i, w) in pool.iter().enumerate() {
+            for (i, w) in l.expert_weights().iter().enumerate() {
                 let st = cl.strides[i];
                 let pr = w.range();
-                let pool_at = BufferRange { offset: pr.offset + p as u64 * st, range: st, ..pr };
-                d2h.push((pool_at, cl.host[i].slice(spare as u64 * st, st), st));
-                h2d.push((cl.host[i].slice(h as u64 * st, st), pool_at, st));
-                bytes += 2 * st;
+                let pool_at = BufferRange { offset: pr.offset + s.p as u64 * st, range: st, ..pr };
+                out.push(match stage {
+                    SwapStage::Evicting => (pool_at, cl.host[i].slice(s.spare as u64 * st, st), st),
+                    SwapStage::Filling => (cl.host[i].slice(s.h as u64 * st, st), pool_at, st),
+                });
+                bytes += st;
             }
-            r.map[v as usize] = EMAP_COLD | spare;
-            r.map[e as usize] = p;
-            r.pool_owner[p as usize] = e;
-            r.free.insert(0, h); // reused after this round's spares
         }
-        // D2H of every victim, then H2D of every promoted expert.
-        match self.copyq.as_mut() {
-            Some(q) => {
-                q.begin()?;
-                let v1 = q.submit(&d2h, None)?;
-                let v2 = q.submit(&h2d, Some((q.timeline.sem, v1)))?;
-                q.timeline.wait(v2)?;
-            }
-            None => {
-                self.rec.begin()?;
-                for &(s, d, n) in &d2h {
-                    self.rec.copy(s, d, n);
+        (out, bytes)
+    }
+
+    /// Apply a finished stage of a swap batch to the maps (host truth and the GPU copy).
+    /// Evicting done: each victim now reads its host copy and its pool entry is unmapped.
+    /// Filling done: each promoted expert reads its pool entry and its old host entry is free.
+    fn apply_swaps(&mut self, swaps: &[Swap], stage: SwapStage) {
+        for s in swaps {
+            let r = self.res[s.li].as_mut().expect("resident state");
+            match stage {
+                SwapStage::Evicting => r.map[s.v as usize] = EMAP_COLD | s.spare,
+                SwapStage::Filling => {
+                    r.map[s.e as usize] = s.p;
+                    r.pool_owner[s.p as usize] = s.e;
+                    r.free.insert(0, s.h); // reused after the current spares
                 }
-                self.rec.barrier();
-                for &(s, d, n) in &h2d {
-                    self.rec.copy(s, d, n);
-                }
-                self.rec.submit_wait()?;
             }
         }
         let emap = self.g.emap.as_mut().expect("expert maps");
-        for &(_, li, ..) in &cand {
-            let r = self.res[li].as_ref().expect("resident state");
-            emap.bytes_mut()[li * self.g.emap_stride as usize..][..r.map.len() * 4].copy_from_slice(bytemuck::cast_slice(&r.map));
+        for s in swaps {
+            let r = self.res[s.li].as_ref().expect("resident state");
+            emap.bytes_mut()[s.li * self.g.emap_stride as usize..][..r.map.len() * 4].copy_from_slice(bytemuck::cast_slice(&r.map));
         }
-        self.res_stats.swaps += cand.len() as u64;
-        self.res_stats.swap_bytes += bytes;
-        self.res_stats.swap_ms += t0.elapsed().as_secs_f64() * 1e3;
-        Ok(cand.len())
     }
 
-    /// Rebalance until the pools stop changing (at most `rounds` rounds of the full per-layer
-    /// spare budget): after a prefill, whose routing is a good predictor of the decode's.
-    fn settle(&mut self, rounds: usize) -> Result<()> {
-        if promote_per_call() == 0 {
-            return Ok(());
-        }
-        for _ in 0..rounds {
-            if self.rebalance(usize::MAX)? == 0 {
-                break;
+    /// Submit one stage's copies. On the transfer queue they run asynchronously (returns the
+    /// timeline value that completes them); without one they run inline on the compute queue
+    /// and are waited for (returns 0).
+    fn submit_swaps(&mut self, swaps: &[Swap], stage: SwapStage) -> Result<u64> {
+        let (regions, bytes) = self.swap_regions(swaps, stage);
+        self.res_stats.swap_bytes += bytes;
+        match self.copyq.as_mut() {
+            Some(q) => q.submit(&regions, None),
+            None => {
+                self.rec.begin()?;
+                for &(s, d, n) in &regions {
+                    self.rec.copy(s, d, n);
+                }
+                self.rec.submit_wait()?;
+                Ok(0)
             }
         }
+    }
+
+    /// Whether the copy timeline reached `value` (`wait`: block until it does).
+    fn copies_done(&self, value: u64, wait: bool) -> Result<bool> {
+        let Some(q) = self.copyq.as_ref() else { return Ok(true) };
+        if wait {
+            q.timeline.wait(value)?;
+            return Ok(true);
+        }
+        Ok(q.timeline.reached()? >= value)
+    }
+
+    /// M13 async swaps, called after every forward call (the compute queue is idle then). A
+    /// swap batch runs in two stages, each overlapping the following forward calls:
+    /// 1. **Evicting:** victims are copied pool → spare host entry. The maps are unchanged,
+    ///    so compute keeps reading the victims from the pool (both sides only read it).
+    /// 2. **Filling** (once 1 landed): victims are remapped to their host copies, then the
+    ///    promoted experts are copied host → the freed pool entries, which no map points to.
+    /// 3. Once 2 landed, the promoted experts are remapped to the pool and a new batch starts.
+    ///
+    /// A stage whose copies are still in flight is left alone, so a call never waits on swaps.
+    fn swap_step(&mut self) -> Result<()> {
+        if promote_per_call() == 0 || self.g.emap.is_none() {
+            return Ok(());
+        }
+        let budget = self.swap_budget();
+        let t0 = Instant::now();
+        match self.pending.take() {
+            Some(p) if !self.copies_done(p.value, false)? => self.pending = Some(p),
+            Some(p) => self.advance(p, true)?,
+            None => self.start_swaps(budget)?,
+        }
+        self.res_stats.swap_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    /// Move a batch whose copies landed to its next stage; after the last one, optionally
+    /// start a new batch.
+    fn advance(&mut self, p: PendingSwaps, restart: bool) -> Result<()> {
+        match p.stage {
+            SwapStage::Evicting => {
+                self.apply_swaps(&p.swaps, SwapStage::Evicting);
+                let value = self.submit_swaps(&p.swaps, SwapStage::Filling)?;
+                self.pending = Some(PendingSwaps { swaps: p.swaps, stage: SwapStage::Filling, value });
+            }
+            SwapStage::Filling => {
+                self.apply_swaps(&p.swaps, SwapStage::Filling);
+                self.res_stats.swaps += p.swaps.len() as u64;
+                self.settling = self.settling.saturating_sub(1);
+                if restart {
+                    self.start_swaps(self.swap_budget())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Swaps per batch: unlimited (each layer's spares) while settling after a prefill, else
+    /// the per-call cap.
+    fn swap_budget(&self) -> usize {
+        if self.settling > 0 {
+            usize::MAX
+        } else {
+            promote_per_call()
+        }
+    }
+
+    /// Plan a swap batch and submit its evictions (a settle ends when nothing is left to
+    /// swap).
+    fn start_swaps(&mut self, budget: usize) -> Result<()> {
+        let swaps = self.plan_swaps(budget);
+        if swaps.is_empty() {
+            self.settling = 0;
+        } else {
+            let value = self.submit_swaps(&swaps, SwapStage::Evicting)?;
+            self.pending = Some(PendingSwaps { swaps, stage: SwapStage::Evicting, value });
+        }
+        Ok(())
+    }
+
+    /// Complete the batch in flight, if any (blocking).
+    fn finish_swaps(&mut self) -> Result<()> {
+        while let Some(p) = self.pending.take() {
+            self.copies_done(p.value, true)?;
+            self.advance(p, false)?;
+        }
+        Ok(())
+    }
+
+    /// After a prefill, whose routing is a good predictor of the decode's: rebalance until the
+    /// pools stop changing, in at most `rounds` batches of the full per-layer spare budget.
+    /// `sync`: run them here, blocking; else asynchronously, advanced by the following calls'
+    /// [`Self::swap_step`], so the prefill returns at once (see [`ASYNC_SETTLE_MIN_SEQS`]).
+    fn settle(&mut self, rounds: usize, sync: bool) -> Result<()> {
+        if promote_per_call() == 0 || self.g.emap.is_none() {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        self.settling = rounds;
+        if sync {
+            self.finish_swaps()?;
+            while self.settling > 0 {
+                self.start_swaps(usize::MAX)?;
+                if self.pending.is_none() {
+                    break;
+                }
+                self.finish_swaps()?;
+            }
+            self.settling = 0;
+        } else if self.pending.is_none() {
+            self.start_swaps(usize::MAX)?;
+        }
+        self.res_stats.swap_ms += t0.elapsed().as_secs_f64() * 1e3;
         Ok(())
     }
 
@@ -710,7 +874,7 @@ impl<'a, 'm> Session<'a, 'm> {
         let next = self.g.next.as_slice::<u32>()[0];
         self.last_host_ms = ((t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3);
         self.observe(1);
-        self.rebalance(promote_per_call())?;
+        self.swap_step()?;
         Ok(next)
     }
 
@@ -722,6 +886,14 @@ impl<'a, 'm> Session<'a, 'm> {
         Ok((self.rec.profile_results()?, argmax(&l)))
     }
 
+    /// Run one batched decode step (as [`Self::decode_batch`]) with a GPU timestamp after
+    /// every dispatch; returns (pipeline + grid, ns) per dispatch.
+    pub fn profile_batch(&mut self, rows: &[(u32, u32)]) -> Result<Vec<(String, f64)>> {
+        self.rec.enable_profiling(8192)?;
+        self.decode_batch(rows)?;
+        self.rec.profile_results()
+    }
+
     /// Profile one prefill chunk (the first `max_batch` of `tokens`); advances `pos` like
     /// [`Self::forward`] (call [`Self::reset`] afterwards to start over).
     pub fn profile_forward(&mut self, tokens: &[u32]) -> Result<Vec<(String, f64)>> {
@@ -729,6 +901,11 @@ impl<'a, 'm> Session<'a, 'm> {
         let n = tokens.len().min(self.g.cfg.max_batch as usize);
         self.forward(&tokens[..n])?;
         self.rec.profile_results()
+    }
+
+    /// The GPU argmax of the last call's first `n` output rows.
+    pub fn last_tokens(&self, n: usize) -> Vec<u32> {
+        self.g.next.as_slice::<u32>()[..n].to_vec()
     }
 
     /// The GPU argmax of the last forward call's (first output row's) logits.

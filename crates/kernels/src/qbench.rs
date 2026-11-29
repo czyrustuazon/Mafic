@@ -75,7 +75,7 @@ impl<'a> QGemvProblem<'a> {
             "{groups} workgroups exceed the device limit"
         );
         sub.upload(&self.y, bytemuck::cast_slice(&vec![f32::NAN; self.n as usize]))?;
-        let push: Vec<u8> = [self.n, self.k, 1, 0, 0, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let push: Vec<u8> = [self.n, self.k, 1, 0, 0, 0, 0, 0, 1, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
         let mut rec = Recorder::new(ctx)?;
         let mut arena = DescriptorArena::new(ctx);
         let mut times = Vec::with_capacity(timing.runs);

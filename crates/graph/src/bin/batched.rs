@@ -10,7 +10,9 @@
 //! larger batches use the tensor-core GEMM (f16 inputs), so near-tie flips are possible.
 //!
 //! Usage: vulkan-llm-batched --model M [--vram-budget 16G] [--npp 128] [--ntg 128]
-//!        [--npl 1,8,16,32] [--batch 2048] [--kv-f32] [--verify] [--no-coopmat]
+//!        [--npl 1,8,16,32] [--batch 2048] [--kv-f32] [--verify] [--no-coopmat] [--profile]
+//!
+//! `--profile` prints the per-dispatch GPU time of 4 batched decode steps per B instead.
 //!
 //! `--batch` is the prefill chunk (tokens per forward call), like llama.cpp's `-ub`.
 
@@ -30,6 +32,7 @@ fn main() -> Result<()> {
     let (mut model_path, mut budget, mut npp, mut ntg) = (None, None, 128usize, 128usize);
     let mut npl: Vec<usize> = vec![1, 8, 16, 32];
     let (mut verify, mut coopmat, mut max_batch, mut kv_f16) = (false, true, 2048u32, true);
+    let mut profile = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = || args.next().with_context(|| format!("{a} needs a value"));
@@ -43,6 +46,7 @@ fn main() -> Result<()> {
             "--no-coopmat" => coopmat = false,
             "--batch" => max_batch = val()?.parse()?,
             "--kv-f32" => kv_f16 = false,
+            "--profile" => profile = true,
             other => bail!("unknown argument {other:?}"),
         }
     }
@@ -132,6 +136,24 @@ fn main() -> Result<()> {
 
     // Warm-up (the GPU idles at low clocks while the model loads).
     run(&mut sess, max_b.min(4), 4)?;
+
+    if profile {
+        // Per-dispatch GPU time of batched decode steps: prefill B sequences, decode 16
+        // steps (pools settle), then profile 4 steps.
+        const STEPS: usize = 4;
+        for &b in &npl {
+            let (out, ..) = run(&mut sess, b, 16)?;
+            let mut cur: Vec<u32> = out.iter().map(|o| *o.last().expect("tokens")).collect();
+            let mut runs = Vec::new();
+            for _ in 0..STEPS {
+                let rows: Vec<(u32, u32)> = cur.iter().enumerate().map(|(s, &t)| (s as u32, t)).collect();
+                runs.push(sess.profile_batch(&rows)?);
+                cur = sess.last_tokens(rows.len());
+            }
+            print_profile(&format!("GPU profile, decode step at B={b}"), &runs, STEPS as f64);
+        }
+        return Ok(());
+    }
     // Swaps: M13 expert swaps during the row's prefill + decode (count, ms; included in the
     // times).
     println!("|    PP |     TG |    B |   T_PP s | S_PP t/s |   T_TG s | S_TG t/s |      swaps |");
@@ -157,4 +179,23 @@ fn main() -> Result<()> {
         bail!("{issues} validation issue(s)");
     }
     Ok(())
+}
+
+/// Aggregate per-dispatch timings by label over `runs`, per run (`per` runs).
+fn print_profile(title: &str, runs: &[Vec<(String, f64)>], per: f64) {
+    let mut agg: std::collections::HashMap<&str, (f64, usize)> = Default::default();
+    let mut total = 0.0;
+    for (label, ns) in runs.iter().flatten() {
+        let e = agg.entry(label.as_str()).or_default();
+        e.0 += ns;
+        e.1 += 1;
+        total += ns;
+    }
+    let mut rows: Vec<_> = agg.into_iter().collect();
+    rows.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
+    println!("{title} ({:.3} ms total, serialized by timestamps):", total / 1e6 / per);
+    println!("  {:>8} {:>6} {:>7}  dispatch", "ms", "%", "count");
+    for (label, (ns, n)) in rows.iter().take(25) {
+        println!("  {:>8.3} {:>5.1}% {:>7}  {label}", ns / 1e6 / per, 100.0 * ns / total, *n as f64 / per);
+    }
 }

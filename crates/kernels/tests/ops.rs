@@ -654,6 +654,61 @@ fn moe_expert_map_two_passes() {
     }
 }
 
+/// M13 multi-column GEMV: dense batches (GEMV_NCOL columns per workgroup) and expert-grouped
+/// slots (with hot/cold residency passes) give bit-identical results to one column per
+/// workgroup (the per-column path with expert ids), for every input mode and weight type.
+#[test]
+fn gemv_multi_column_matches_single() {
+    let Some(Env { ctx }) = env() else { return };
+    let sub = Submitter::new(&ctx).unwrap();
+    let ops = Ops::new(&ctx, GemvConfigs::default()).unwrap();
+    let (experts, n, tokens, top) = (5usize, 96usize, 7usize, 3usize);
+    let slots = tokens * top;
+    let map = [0u32, EMAP_COLD | 1, 1, EMAP_COLD, 2];
+    let (hot, cold) = ([0usize, 2, 4], [3usize, 1]);
+    // Skewed routing so experts get 1..many slots (tiles of 1..4 columns).
+    let ids: Vec<u32> = (0..slots).map(|s| [0u32, 0, 2, 0, 3, 1, 0, 2, 4][(s * 5 + s / 4) % 9]).collect();
+    for k in [512usize, 768] {
+        let norm = test_values(k, 71);
+        let nb = upload_f32(&ctx, &sub, &norm).unwrap();
+        for q in [QType::F32, QType::Q4K, QType::Q6K] {
+            let wb = random_weights(q, experts * n, k, 72);
+            let per = wb.len() / experts;
+            let pick = |es: &[usize]| -> Vec<u8> { es.iter().flat_map(|&e| wb[e * per..(e + 1) * per].to_vec()).collect() };
+            let (w, pool, coldb) = (upload(&ctx, &sub, &wb).unwrap(), upload(&ctx, &sub, &pick(&hot)).unwrap(), upload(&ctx, &sub, &pick(&cold)).unwrap());
+            let (idb, mapb) = (upload_u32(&ctx, &sub, &ids).unwrap(), upload_u32(&ctx, &sub, &map).unwrap());
+            let zero_ids = upload_u32(&ctx, &sub, &vec![0u32; slots]).unwrap();
+            for (mode, xin) in [("plain", XIn::Plain), ("rmsnorm", XIn::RmsNorm { weight: nb.whole(), eps: 1e-6 }), ("swiglu", XIn::SwiGlu)] {
+                let width = if mode == "swiglu" { 2 * k } else { k };
+                let xb = upload_f32(&ctx, &sub, &test_values(slots * width, 73)).unwrap();
+                // Dense, `tokens` columns: multi-column vs per-column (expert ids all 0).
+                let (want, got) = (zeros(&ctx, &sub, tokens * n).unwrap(), zeros(&ctx, &sub, tokens * n).unwrap());
+                run(&ctx, |rec, ar| {
+                    ops.gemv_mapped(rec, ar, q, w.whole(), xb.whole(), xin, want.whole(), Some(zero_ids.whole()), None, n as u32, k as u32, tokens as u32, 1, false)?;
+                    ops.gemv_cols(rec, ar, q, w.whole(), xb.whole(), xin, got.whole(), None, None, n as u32, k as u32, tokens as u32, 1, false, true)
+                });
+                assert_eq!(read_f32(&sub, &got), read_f32(&sub, &want), "dense multi-column {} k={k} {mode}", q.label());
+                // Grouped MoE slots (x_div = top for plain / norm inputs, 1 for SwiGLU rows),
+                // hot + cold passes vs per-column unmapped.
+                let x_div = if mode == "swiglu" { 1 } else { top as u32 };
+                let grp = upload_u32(&ctx, &sub, &vec![u32::MAX; moe_group_words(slots as u32, experts as u32) as usize]).unwrap();
+                let (want, got) = (zeros(&ctx, &sub, slots * n).unwrap(), zeros(&ctx, &sub, slots * n).unwrap());
+                run(&ctx, |rec, ar| {
+                    ops.gemv_mapped(rec, ar, q, w.whole(), xb.whole(), xin, want.whole(), Some(idb.whole()), None, n as u32, k as u32, slots as u32, x_div, false)?;
+                    ops.moe_group_gemv(rec, ar, idb.whole(), grp.whole(), slots as u32, experts as u32)?;
+                    rec.barrier();
+                    let g = |rec: &mut Recorder, ar: &mut DescriptorArena, wr, m| {
+                        ops.gemv_grouped(rec, ar, q, wr, xb.whole(), xin, got.whole(), (grp.whole(), experts as u32), m, n as u32, k as u32, slots as u32, x_div, false)
+                    };
+                    g(rec, ar, pool.whole(), Some(EMap { map: mapb.whole(), pass: EPass::Hot }))?;
+                    g(rec, ar, coldb.whole(), Some(EMap { map: mapb.whole(), pass: EPass::Cold }))
+                });
+                assert_eq!(read_f32(&sub, &got), read_f32(&sub, &want), "grouped multi-column {} k={k} {mode}", q.label());
+            }
+        }
+    }
+}
+
 /// M13 f16 KV cache: the KV store writes each value rounded to f16 at its row.
 #[test]
 fn kv_store_f16() {

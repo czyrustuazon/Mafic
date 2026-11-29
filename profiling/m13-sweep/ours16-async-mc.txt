@@ -1,0 +1,13 @@
+﻿
+VRAM: ours 15.83 GiB of budget 16.00 GiB (peak 15.83 GiB, 645 allocations: weights 13.70 GiB, kv 1.51 GiB, activations 
+446.9 MiB, staging 186.8 MiB); driver heap usage 15.94 GiB / budget 22.82 GiB / size 23.57 GiB; pinned host 4.09 GiB
+residency: 28 of 128 experts per layer cold (pinned host memory)
+|    PP |     TG |    B |   T_PP s | S_PP t/s |   T_TG s | S_TG t/s |      swaps |
+|-------|--------|------|----------|----------|----------|----------|------------|
+|   128 |    128 |    1 |    0.089 |   1435.3 |    0.850 |    150.6 |    97   25ms |
+|   128 |    128 |    8 |    0.229 |   4478.9 |    3.519 |    291.0 |   469   33ms |
+|   128 |    128 |   16 |    0.411 |   4988.5 |    6.045 |    338.8 |   329   34ms |
+|   128 |    128 |   32 |    0.828 |   4945.8 |    7.956 |    514.9 |   606   37ms |
+|   128 |    128 |   64 |    1.647 |   4974.7 |   10.393 |    788.2 |   879   42ms |
+
+

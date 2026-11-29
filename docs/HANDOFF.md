@@ -1,7 +1,7 @@
 # Handoff — next session
 
 **Date scaffolded:** 2026-11-20  
-**Milestone status (2026-11-28):** **M0–M9 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** **M9 parity vs llama.cpp passes on both models.** Speed work done (decode 0.85× llama.cpp Vulkan). **M10 VRAM budget, M11 residency and M12 copy/compute overlap done** (30B under a 16 GB cap: prefill 2984 tok/s). Multi-sequence batched decode done. **M13 per-expert residency done (2026-11-29):** at 16 GB, B=32 decode 512 tok/s (1.45× llama.cpp CUDA's best batched decode at the cap), B=1 142 (CUDA 109), prefill 2650–3028. **llama.cpp sweep + f16 KV / 2048-token chunks done:** at a matched 16 GB peak we beat the best fitting llama.cpp CUDA config in every row (decode 1.11–3.5×, best over B 2.9×; prefill 1.46–9.8×, ≥ 1.5× except B=64). Next: decide on closing M13, then async swaps.
+**Milestone status (2026-11-28):** **M0–M9 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** **M9 parity vs llama.cpp passes on both models.** Speed work done (decode 0.85× llama.cpp Vulkan). **M10 VRAM budget, M11 residency and M12 copy/compute overlap done** (30B under a 16 GB cap: prefill 2984 tok/s). Multi-sequence batched decode done. **M13 per-expert residency done (2026-11-29):** at 16 GB, B=32 decode 512 tok/s (1.45× llama.cpp CUDA's best batched decode at the cap), B=1 142 (CUDA 109), prefill 2650–3028. **llama.cpp sweep + f16 KV / 2048-token chunks done:** at a matched 16 GB peak we beat the best fitting llama.cpp CUDA config in every row (decode 1.11–3.5×, best over B 2.9×; prefill 1.46–9.8×, ≥ 1.5× except B=64). **Async swaps + multi-column LM head done (uncommitted):** prefill at B ≥ 8 settles the expert pools during decode (B=8 3785 → 4479 tok/s, B=64 1.47× CUDA); 16 GB decode 151/291/339/515/788 at B=1–64. Next: decide on closing M13.
 
 ## ▶ Resume here (2026-11-29, after M13 per-expert residency; jump to "M13 per-expert residency" below)
 
@@ -104,11 +104,32 @@ cargo test --release --workspace                                 # all CPU-refer
   - Single 491-token prompt: 3298 tok/s at the cap.
   - Every row now wins, and prefill is ≥ 1.5× except B=64 at 1.46×. Details: [profiling/m13-sweep/README.md](../profiling/m13-sweep/README.md).
 
+**Async expert swaps (done 2026-11-29, uncommitted).**
+- **Pipeline.** A swap batch now runs in two stages on the transfer queue, each overlapping the following forward calls; `Session::swap_step` runs after every call and never waits.
+  1. **Evicting:** victims are copied pool → spare host entry with the maps unchanged (compute and the copy both only read the pool entry).
+  2. **Filling:** once 1 landed, victims are remapped to their host copies, then the promoted experts are copied host → the freed pool entries, which no map points to.
+  3. Once 2 landed, the promoted experts are remapped to the pool and the next batch is planned.
+  - Maps are only written between calls, while the compute queue is idle. Prefill slot copies may read a spare entry mid-eviction, but no map points to it yet.
+- **CopyQueue.** `begin()` (which waited for every earlier copy) is gone. `submit` reuses a command buffer only once the timeline passed its last signal, else allocates one. `Timeline::reached()` reads the counter without blocking.
+- **Settle after prefill.** Prefills of ≥ `ASYNC_SETTLE_MIN_SEQS` = 8 sequences settle asynchronously: unlimited batches advanced by the decode steps, so `prefill_multi` returns at once. Smaller prefills, including every `forward_seq`, still settle before returning. A settle stage is ~30 ms of copies: a B ≥ 8 step hides one per step, but B=1 steps (~7 ms) would decode dozens of steps on unsettled pools (TG 137 → 125). `VULKAN_LLM_SYNC_SETTLE=1/0` forces either.
+- **Result** (30B, 16 GB, same config as the f16 row; log `profiling/m13-sweep/ours16-async.txt`):
+  - Prefill: 1357/4499/4950/4909/4961 at B=1/8/16/32/64 (sync settle in the same session: 1373/3785/4589/4612/4692). vs CUDA's best fitting: 9.2/2.61/1.80/1.51/1.47×.
+  - Decode: 136/267/308/502/768, unchanged within run-to-run noise (±2–3% across today's runs). Swap host time per row is 31–41 ms, down from 68–290. Decode swap cost was only ~1–4% of TG to begin with.
+  - Swaps off (`VULKAN_LLM_PROMOTE=0`) for reference: TG 31/59/83/91/152, so swaps are essential, just cheap.
+- **Correctness.** Exact parity (`--no-coopmat --cpu`) under the cap is unchanged: 7968/7968 expert sets, logits ≤ 1e-4. Tensor-core parity is 3/3 under the cap. Batched verify is identical at B=4/8/16. B=32 has 29/32 identical, with the same 3 near-tie flips with swaps off (an f16 path effect, not swaps). `cargo test` is green.
+
+**4096-token chunks (tried 2026-11-29, not adopted).** `--batch 4096` gives B=64 prefill 4926 vs 4961 tok/s at 2048 (log `ours16-async-b4096.txt`). Adding `VULKAN_LLM_MOE_CHUNK=4096` gives +2.4% (5106 vs 4984, short-context config), but the larger scratch keeps 3 more experts per layer cold. Prefill at B ≥ 16 has plateaued at ~4950 tok/s: the lever now is GEMM kernel speed (`gemm_qcm` is staging-bound), not chunk size. So no llama.cpp ub 4096 run.
+
+**Multi-column GEMV (done 2026-11-29, uncommitted; only the LM head uses it).**
+- **Profile first.** New `vulkan-llm-batched --profile` (per-dispatch GPU time of 4 decode steps per B, `Session::profile_batch`). At full VRAM every GEMV scales linearly with B: dense q/k/v/o 0.97 → 4.4 → 8.4 ms at B=1/8/16, LM head 0.28 → 2.34 → 4.44 ms, MoE linear in slots.
+- **Kernel.** `gemv_q.glsl` and `gemv_q_q4k.comp` take `NCOL` (spec constant 2) and push constants `cols`, `grouped`. `gemv_cols.glsl` picks a workgroup's columns: NCOL consecutive columns (dense), or a tile of slots routed to one expert (grouped, from `moe_group` with tile height NCOL). x is staged per column, at 8 KiB of shared memory each, so `GEMV_NCOL` = 4. Per (row, column) the arithmetic is unchanged, so results are bit-identical to one column per workgroup (test `gemv_multi_column_matches_single`: F32/Q4_K/Q6_K × k 512/768 × plain/RMS-norm/SwiGLU, dense and grouped with hot/cold passes). Ops API: `gemv_cols(…, multi)`, `gemv_grouped`, `moe_group_gemv`. `gemv_mapped` goes multi-column only for dense weights ≥ `GEMV_MULTI_MIN_BYTES` (128 MiB), which means the LM head.
+- **Why only the LM head.** B=8 full VRAM, per step: the LM head (255 MB, beyond L2) drops 2.34 → 1.05 ms. But the L2-resident dense projections go 6.2 → 8.3 ms and the expert-grouped MoE GEMVs 12.8 → 15.1 ms (NCOL=2: about break-even). Per-column GEMVs at B ≥ 8 are bound by ALU and latency, not weight bytes: the kernel still unpacks each weight once per column, and 32 KiB of shared memory per workgroup cuts occupancy. Winning there needs weights unpacked once for all columns. llama.cpp's mmvq does that with int8-quantized x and integer dot products, which would give up the exact f32 path.
+- **Result.** B=8 step 24.2 → 22.8 ms, B=16 44.8 → 42.0 ms (full VRAM). At 16 GB (log `ours16-async-mc.txt`), TG 151/291/339/515/788 at B=1/8/16/32/64 (was 136/267/308/502/768; B=1 also gains from the gemv_q re-tune). Prefill is unchanged (4479–4989). gemv_q was re-tuned (shader hash changed). Exact and tensor-core parity under the cap pass, batched verify is identical at B ≤ 16, and `cargo test` is green.
+
 **Next.**
-1. Decide whether 1.46× at B=64 closes M13 (the exit gate, "win against the strongest llama.cpp config", holds in every row).
-2. Async swaps: swap copies run synchronously between calls (~100–290 ms per 128-step run). Submit them on the copy queue and have the next step wait only at the swapped layer.
-3. Larger prefill chunks (4096) for B=64. A fair comparison needs llama.cpp at `-b/-ub 4096` too.
-4. Multi-column GEMV for full-VRAM decode batches (unchanged from before).
+1. Decide whether 1.47× at B=64 prefill closes M13 (the exit gate, "win against the strongest llama.cpp config", holds in every row; decode at 16 GB is now 1.20–3.3× CUDA's best fitting config per B).
+2. Prefill GEMM speed (`gemm_qcm` double-buffered staging / BK 64). This is now the prefill limit at B ≥ 16, and it is also the 8B prefill gap.
+3. Batched-decode GEMV that unpacks weights once for several columns (probably int8 x + integer dot products, opt-in so the exact path stays). This is the remaining full-VRAM decode gap vs llama.cpp CUDA (B=8 332 vs 885).
 
 **Speed work (2026-11-28).** Decode: 30B 128 → **219 tok/s** (llama.cpp CUDA 252), 8B 90 → 142. Prefill (warm, 498 tokens): 30B 378 → 3329, 8B 256 → 2318. Details are in the RESULTS "Decode speed pass", "Prefill GEMM" and "Prefill attention + tensor cores" rows.
 1. ✓ Host overhead 2.3 → 0.15 ms/token: `Session::decode_greedy` records once and resubmits (positions are read from buffers), with GPU argmax and HOST_CACHED readback.

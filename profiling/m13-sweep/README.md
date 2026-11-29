@@ -1,5 +1,35 @@
 # M13 sweep: Qwen3-Coder-30B-A3B Q4_K_M at a 16 GB cap (2026-11-29)
 
+## Latest: async swaps + multi-column LM head
+
+Same config ([log](ours16-async-mc.txt)). The LM head now reads its weights once per 4
+decode rows, and gemv_q was re-tuned.
+
+| B | decode ours | decode llama.cpp CUDA | ratio | prefill ours | prefill llama.cpp CUDA | ratio |
+|---|---|---|---|---|---|---|
+| 1 | **151** | 95 | 1.59× | **1435** | 148 | 9.7× |
+| 8 | **291** | 225 | 1.29× | **4479** | 1727 | 2.59× |
+| 16 | **339** | 282 | 1.20× | **4989** | 2756 | 1.81× |
+| 32 | **515** | 147 | 3.5× | **4946** | 3246 | 1.52× |
+| 64 | **788** | 237 | 3.3× | **4975** | 3364 | 1.48× |
+
+## Update: async expert swaps
+
+Same config as the f16 table below ([log](ours16-async.txt)). Prefills of ≥ 8 sequences now
+settle the expert pools during decode instead of before returning; swap copies never block
+a call.
+
+| B | decode ours | decode llama.cpp CUDA | prefill ours | prefill llama.cpp CUDA | prefill ratio |
+|---|---|---|---|---|---|
+| 1 | 136 | 95 | 1357 | 148 | 9.2× |
+| 8 | 267 | 225 | **4499** | 1727 | 2.61× |
+| 16 | 308 | 282 | **4950** | 2756 | 1.80× |
+| 32 | 502 | 147 | **4909** | 3246 | 1.51× |
+| 64 | 768 | 237 | **4961** | 3364 | 1.47× |
+
+Decode is unchanged within run-to-run noise (±2–3%). Prefill at B ≥ 8 gains 8–19% over a
+synchronous settle in the same session (3785/4589/4612/4692).
+
 ## Current result (f16 KV + chunk-independent scratch)
 
 After the first sweep (below), three changes landed:
