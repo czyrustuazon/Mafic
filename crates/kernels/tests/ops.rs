@@ -521,6 +521,16 @@ fn gemm_q_dense_and_grouped() {
                 (0..m).flat_map(|r| (0..n).map(move |j| (r, j))).map(|(r, j)| c0[r * n + j] as f64 + dot(0, j, &a[r * k..(r + 1) * k])).collect();
             assert_close(&read_f32(&sub, &cb), &want, tol.0, tol.1, &format!("gemm_q dense {} k={k} f16={f16_in}", q.label()));
 
+            // Dense, 8 rows (batched decode; on tensor cores this splits K), overwriting C.
+            let m8 = 8usize;
+            let c8 = upload_f32(&ctx, &sub, &test_values(m8 * n, 21)).unwrap();
+            run(&ctx, |rec, ar| {
+                ops.gemm_q(rec, ar, q, w.whole(), ab.whole(), c8.whole(), None, m8 as u32, n as u32, k as u32, 1, false)
+            });
+            let want: Vec<f64> =
+                (0..m8).flat_map(|r| (0..n).map(move |j| (r, j))).map(|(r, j)| dot(0, j, &a[r * k..(r + 1) * k])).collect();
+            assert_close(&read_f32(&sub, &c8), &want, tol.0, tol.1, &format!("gemm_q dense m=8 {} k={k} f16={f16_in}", q.label()));
+
             // Grouped: 40 tokens × top-2 = 80 slots over 5 experts; A rows are tokens (x_div 2).
             let (tokens, top) = (40usize, 2usize);
             let slots = tokens * top;
@@ -735,6 +745,48 @@ fn kv_store_f16() {
         for (ti, &p) in positions.iter().enumerate() {
             for i in 0..width {
                 assert_eq!(got[(bases[ti] + p) as usize * width + i], f32_to_f16(src[ti * width + i]), "kv_store_f16 t={ti} i={i}");
+            }
+        }
+    }
+}
+
+/// Split-K (dense tensor-core GEMM at small m) only reorders f32 sums of the same f16
+/// products, so it must match the unsplit GEMM to f32 rounding, far tighter than the f16
+/// tolerance of `gemm_q_dense_and_grouped`. Catches a lost or doubled block at a slice
+/// boundary (the Q6_K loader works in 128-value halves loaded two slabs ahead).
+#[test]
+fn gemm_splitk_matches_unsplit() {
+    let Some(Env { ctx }) = env() else { return };
+    let sub = Submitter::new(&ctx).unwrap();
+    let split = Ops::new(&ctx, GemvConfigs::default()).unwrap();
+    if !split.uses_coopmat() {
+        return;
+    }
+    // VULKAN_LLM_SPLITK is read when Ops is built.
+    std::env::set_var("VULKAN_LLM_SPLITK", "1");
+    let plain = Ops::new(&ctx, GemvConfigs::default()).unwrap();
+    std::env::remove_var("VULKAN_LLM_SPLITK");
+    for q in QTYPES {
+        for (m, n, k) in [(8usize, 512usize, 2048usize), (5, 200, 768), (16, 1024, 4096)] {
+            let wb = random_weights(q, n, k, 31);
+            let w = upload(&ctx, &sub, &wb).unwrap();
+            let a = test_values(m * k, 32);
+            let c0 = test_values(m * n, 33);
+            let ab = upload_f32(&ctx, &sub, &a).unwrap();
+            let mut outs = Vec::new();
+            for (ops, acc) in [(&split, true), (&plain, true), (&split, false), (&plain, false)] {
+                let cb = upload_f32(&ctx, &sub, &c0).unwrap();
+                run(&ctx, |rec, ar| ops.gemm_q(rec, ar, q, w.whole(), ab.whole(), cb.whole(), None, m as u32, n as u32, k as u32, 1, acc));
+                outs.push(read_f32(&sub, &cb));
+            }
+            for (x, y, what) in [(&outs[0], &outs[1], "accumulate"), (&outs[2], &outs[3], "overwrite")] {
+                let scale = y.iter().fold(0f32, |s, v| s.max(v.abs())).max(1e-6);
+                let diff = x.iter().zip(y).fold(0f32, |d, (a, b)| d.max((a - b).abs()));
+                assert!(
+                    diff <= 2e-5 * scale, // observed ≤ 6.5e-6 relative (4090); a lost block is ~1e-1
+                    "{} m={m} n={n} k={k} {what}: split vs unsplit max |Δ| {diff:e} (scale {scale:e})",
+                    q.label()
+                );
             }
         }
     }

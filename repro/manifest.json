@@ -59,13 +59,28 @@
   ],
   "parity": {
     "prompts": [
-      ["--prompt", "The capital of France is"],
-      ["--chat", "--prompt", "Write a Python function that checks whether a number is prime."],
-      ["--prompt-file", "parity/prompt3.txt"]
+      [
+        "--prompt",
+        "The capital of France is"
+      ],
+      [
+        "--chat",
+        "--prompt",
+        "Write a Python function that checks whether a number is prime."
+      ],
+      [
+        "--prompt-file",
+        "parity/prompt3.txt"
+      ]
     ],
     "modes": [
-      ["--cpu"],
-      ["--no-coopmat", "--cpu"]
+      [
+        "--cpu"
+      ],
+      [
+        "--no-coopmat",
+        "--cpu"
+      ]
     ]
   },
   "bands": {
@@ -80,50 +95,50 @@
         "30b-16g": [
           {
             "b": 1,
-            "pp": 2124.5,
-            "tg": 136.3
+            "pp": 2144.7,
+            "tg": 137.8
           },
           {
             "b": 8,
-            "pp": 5420.5,
-            "tg": 292.0
+            "pp": 5387.6,
+            "tg": 360.7
           },
           {
             "b": 16,
-            "pp": 8506.6,
-            "tg": 343.1
+            "pp": 8475.2,
+            "tg": 541.4
           },
           {
             "b": 32,
-            "pp": 8475.4,
-            "tg": 755.1
+            "pp": 8479.9,
+            "tg": 822.7
           },
           {
             "b": 64,
-            "pp": 8473.7,
-            "tg": 1171.6
+            "pp": 8449.8,
+            "tg": 1237.8
           }
         ],
         "8b": [
           {
             "b": 1,
-            "pp": 3645.7,
-            "tg": 123.7
+            "pp": 3866.0,
+            "tg": 122.1
           },
           {
             "b": 8,
-            "pp": 5037.9,
-            "tg": 224.6
+            "pp": 4820.9,
+            "tg": 467.0
           },
           {
             "b": 16,
-            "pp": 5043.1,
-            "tg": 239.4
+            "pp": 4924.0,
+            "tg": 847.5
           },
           {
             "b": 32,
-            "pp": 4973.3,
-            "tg": 1104.0
+            "pp": 4891.0,
+            "tg": 1574.8
           }
         ]
       }

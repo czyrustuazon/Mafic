@@ -34,6 +34,11 @@
 #extension GL_KHR_shader_subgroup_basic : require
 
 const uint WG_SIZE = 256;
+// Split-K variant (dense only): the epilogue writes partials to `part`. A specialization
+// constant, not a runtime test of `ksplit`: on the 4090 even an untaken runtime branch to a
+// second output buffer in the epilogue takes every shape to ~16 TFLOP/s, so the variant is
+// its own pipeline and the plain GEMM's code is unchanged.
+layout(constant_id = 0) const bool SPLITK = false;
 #ifndef CM_BM
 #define CM_BM 32
 #endif
@@ -51,6 +56,8 @@ layout(set = 0, binding = 1) readonly buffer A { vec4 a4[]; };
 layout(set = 0, binding = 2) buffer C { float c[]; };
 layout(set = 0, binding = 3) readonly buffer G { uint grp[]; };
 layout(set = 0, binding = 4) readonly buffer Map { uint emap[]; }; // emap.glsl
+// Split-K partials [ksplit][m][n] (dense only), summed into C by splitk_reduce.comp.
+layout(set = 0, binding = 5) writeonly buffer Part { float part[]; };
 
 layout(push_constant) uniform Push {
     uint m;          // dense: rows; grouped: total slots S
@@ -60,7 +67,22 @@ layout(push_constant) uniform Push {
     uint grouped;    // 0 dense, else number of experts E
     uint accumulate; // C += instead of C =
     uint use_map;    // emap.glsl pass (grouped only)
+    // Dense split-K: workgroup z covers K values [z·k/ksplit, (z+1)·k/ksplit) (whole 256-value
+    // blocks) and writes its partial to `part`; 1 = no split. Small-M GEMMs (batched decode,
+    // m = 8–16) have only n / 128 workgroups without it: 4 for a 512-wide projection.
+    uint ksplit;
 };
+
+// This workgroup's K range (whole range unless split). Computed from the workgroup id and
+// push constants each time, never stored in a global: with the loop bounds in (private)
+// globals the driver no longer treats the MMA loop as uniform and every shape drops to
+// ~16 TFLOP/s on the 4090 (as with branches around the MMAs, below).
+uint k_beg() {
+    return gl_WorkGroupID.z * (k / ksplit);
+}
+uint k_end() {
+    return (gl_WorkGroupID.z + 1u) * (k / ksplit);
+}
 
 #include "quant.glsl"
 #include "emap.glsl"
@@ -217,7 +239,7 @@ void load_b(uint tid, uint n0, uint kn, uint e, uint nb) {
     rb_ok = gn < n;
     const bool gp1 = ((kn / 64u) & 1u) != 0u;
     const uint kt = gp1 ? kn + BK : kn; // first slab of the half to load
-    if (rb_ok && (gp1 ? kt < k : kn == 0u)) {
+    if (rb_ok && (gp1 ? kt < k_end() : kn == k_beg())) {
         const uint b0 = ((e * n + gn) * nb + kt / QK) * 210u;
         const uint h = (kt % QK) / 128u;
         // Values 128h + 32g + l, g ∈ 0..3, l ∈ [16 part, 16 part + 16).
@@ -317,15 +339,16 @@ void main() {
         }
     }
 
-    load_a(tid, 0u);
-    load_b(tid, n0, 0u, ew, nb);
+    const uint kb = k_beg(), ke = k_end();
+    load_a(tid, kb);
+    load_b(tid, n0, kb, ew, nb);
     convert_a();
-    convert_b(0u, n0, ew, nb);
-    for (uint k0 = 0; k0 < k; k0 += BK) {
+    convert_b(kb, n0, ew, nb);
+    for (uint k0 = kb; k0 < ke; k0 += BK) {
         store_a(tid);
         store_b(tid);
         barrier();
-        const bool more = k0 + BK < k;
+        const bool more = k0 + BK < ke;
         if (more) {
             load_a(tid, k0 + BK);
             load_b(tid, n0, k0 + BK, ew, nb);
@@ -364,7 +387,11 @@ void main() {
                 const uint gn = n0 + cn + 16u * j + q % 16u;
                 if (s != 0xFFFFFFFFu && gn < n) {
                     const uint ci = s * n + gn;
-                    c[ci] = accumulate != 0u ? c[ci] + tcs[sg * 256u + q] : tcs[sg * 256u + q];
+                    if (SPLITK) {
+                        part[gl_WorkGroupID.z * m * n + ci] = tcs[sg * 256u + q];
+                    } else {
+                        c[ci] = accumulate != 0u ? c[ci] + tcs[sg * 256u + q] : tcs[sg * 256u + q];
+                    }
                 }
             }
             subgroupBarrier();

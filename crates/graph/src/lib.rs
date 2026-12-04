@@ -6,4 +6,4 @@ pub mod reference;
 pub mod session;
 
 pub use model::{Arch, Model, ModelConfig};
-pub use session::{argmax, Session, SessionConfig};
+pub use session::{argmax, gemm_min_tokens, Session, SessionConfig};

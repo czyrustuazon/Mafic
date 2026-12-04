@@ -220,14 +220,31 @@ pub struct Session<'a, 'm> {
     pub last_host_ms: (f64, f64, f64),
 }
 
-/// Chunks of at least this many tokens take the GEMM (prefill) path. Below it the batched
-/// GEMV is faster (30B decode, full VRAM: B=8 342 vs 205 tok/s, B=16 373 vs 348; GEMM wins
-/// from ~B=24: B=32 582 vs 391), because 8–16 rows waste most of a 64-row GEMM tile.
-const GEMM_MIN_TOKENS: u32 = 24;
+/// Chunks of at least this many tokens run the dense projections (and the LM head) as a
+/// GEMM. Since the tensor-core GEMM splits K for small m, 4 rows already beat the batched
+/// GEMV, which unpacks every weight once per column: 8B decode at full VRAM B=8 217 → 463
+/// tok/s, B=16 234 → 876, B=4 199 → 245 (threshold 24 → 4, 4090; at 2 rows the GEMV wins).
+const GEMM_MIN_TOKENS: u32 = 4;
+/// Without tensor cores (`--no-coopmat`, or no cooperative matrices) the dense GEMM is the
+/// scalar one, which has no split-K and loses to the GEMV below ~24 rows.
+const GEMM_MIN_TOKENS_SCALAR: u32 = 24;
+/// MoE expert projections switch to the grouped GEMM at this many tokens (and only when the
+/// dense path is a GEMM too). Below it most experts see one or two slots, so grouped tiles
+/// are mostly padding and the per-slot GEMV is faster.
+const MOE_GEMM_MIN_TOKENS: u32 = 16;
 
-/// GEMM threshold, overridable with VULKAN_LLM_GEMM_MIN for experiments.
-fn gemm_min_tokens() -> u32 {
-    std::env::var("VULKAN_LLM_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(GEMM_MIN_TOKENS)
+fn env_u32(var: &str, default: u32) -> u32 {
+    std::env::var(var).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// Dense GEMM threshold, overridable with VULKAN_LLM_GEMM_MIN for experiments.
+pub fn gemm_min_tokens(coopmat: bool) -> u32 {
+    env_u32("VULKAN_LLM_GEMM_MIN", if coopmat { GEMM_MIN_TOKENS } else { GEMM_MIN_TOKENS_SCALAR })
+}
+
+/// MoE GEMM threshold, overridable with VULKAN_LLM_MOE_GEMM_MIN.
+fn moe_gemm_min_tokens() -> u32 {
+    env_u32("VULKAN_LLM_MOE_GEMM_MIN", MOE_GEMM_MIN_TOKENS)
 }
 
 /// M13: chunks of at least this many tokens copy a partially resident layer's cold experts
@@ -295,7 +312,7 @@ impl<'a, 'm> Session<'a, 'm> {
             + 2 * z.slots
             + moe_group_words(z.slots as u32, c.n_expert.max(1))
             + c.vocab as u64 * cfg.n_seq as u64;
-        kv + rope + floats * 4 + (64 << 20)
+        kv + rope + floats * 4 + vulkan_llm_kernels::ops::SPLITK_SCRATCH_BYTES + (64 << 20)
     }
 
     pub fn new(ctx: &'a DeviceContext, model: &'m Model<'a>, profiles: &KernelProfiles, cfg: SessionConfig) -> Result<Self> {
@@ -975,7 +992,10 @@ impl<'a> Graph<'a, '_> {
         let f = 4u64;
         // Prefill chunks use the quantized GEMM (weights read once per tile of tokens);
         // short chunks and decode use the GEMV path with norms/SwiGLU fused into its input.
-        let gemm = t >= gemm_min_tokens();
+        let gemm = t >= gemm_min_tokens(ops.uses_coopmat());
+        // The MoE GEMV reads the explicitly normed `h` when the dense path is a GEMM, but a
+        // GEMM can't apply a fused norm, so MoE GEMM implies dense GEMM.
+        let moe_gemm = gemm && t >= moe_gemm_min_tokens();
         let act = |b: &DeviceBuffer, width: u32| b.slice(0, t as u64 * width as u64 * f);
         let x = act(&s.x, c.dim);
         let h = act(&s.h, c.dim);
@@ -1020,7 +1040,7 @@ impl<'a> Graph<'a, '_> {
                        cols: u32,
                        x_div: u32,
                        emap: Option<EMap>| {
-            if gemm {
+            if moe_gemm {
                 ops.gemm_q_mapped(rec, ar, w.q, w.range(), src, dst, Some((grp, c.n_expert)), emap, cols, w.n, w.k, x_div, false)
             } else {
                 ops.gemv_mapped(rec, ar, w.q, w.range(), src, xin, dst, Some(ids), emap, w.n, w.k, cols, x_div, false)
@@ -1046,6 +1066,8 @@ impl<'a> Graph<'a, '_> {
          -> Result<(BufferRange, XIn)> {
             let width = cols as u64 * ffn_w as u64 * f;
             let a = s.up.slice(0, width);
+            // Whether these projections run as a GEMM (no fused SwiGLU on the down input).
+            let gemm = if moe.is_some() { moe_gemm } else { gemm };
             let proj = |rec: &mut Recorder, ar: &mut DescriptorArena, w: W, dst: BufferRange, em: Option<EMap>| match moe {
                 Some((ids, grp)) => moe_lin(rec, ar, w, src, xin, dst, ids, grp, cols, x_div, em),
                 None => lin(rec, ar, w, src, xin, dst, false),
@@ -1186,7 +1208,7 @@ impl<'a> Graph<'a, '_> {
                         rec.barrier();
                         ops.moe_route(rec, ar, logits, ids, wts, n, c.n_expert, k, true)?;
                         rec.barrier();
-                        if gemm {
+                        if moe_gemm {
                             ops.moe_group(rec, ar, ids, grp, slots, c.n_expert)?;
                             rec.barrier();
                         }
@@ -1255,7 +1277,7 @@ impl<'a> Graph<'a, '_> {
             }
             rec.barrier();
             let hr = s.h.slice(0, rows_out as u64 * row_len);
-            if rows_out >= gemm_min_tokens() {
+            if rows_out >= gemm_min_tokens(ops.uses_coopmat()) {
                 ops.rms_norm(rec, ar, hr, m.output_norm.range(), hr, rows_out, c.dim, c.eps)?;
                 rec.barrier();
                 ops.gemm_q(rec, ar, o.q, o.range(), hr, logits, None, rows_out, o.n, o.k, 1, false)?;

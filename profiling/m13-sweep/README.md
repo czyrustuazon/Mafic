@@ -1,5 +1,23 @@
 # M13 sweep: Qwen3-Coder-30B-A3B Q4_K_M at a 16 GB cap (2026-11-29)
 
+## Update 2026-12-04: split-K batched decode
+
+Batched decode now runs the dense projections on the split-K tensor-core GEMM from 4 rows,
+and the MoE experts from 16 rows. The configuration is the same as the M15 repro suite
+`30b-16g`, median of 3 runs. llama.cpp numbers are the best fitting CUDA configs below,
+unchanged.
+
+| B | decode ours (was) | decode llama.cpp CUDA | ratio (was) |
+|---|---|---|---|
+| 1 | 138 (143) | 95 | 1.45× (1.51×) |
+| 8 | **361** (295) | 225 | **1.60×** (1.31×) |
+| 16 | **541** (346) | 282 | **1.92×** (1.23×) |
+| 32 | 823 (777) | 147 | 5.6× (5.3×) |
+| 64 | 1238 (1215) | 237 | 5.2× (5.1×) |
+
+Prefill is unchanged (2145 / 5388 / 8475 / 8480 / 8450). B=1 is within the session drift
+noted in [repro/README.md](../../repro/README.md).
+
 ## Final: prefill GEMM rewrite (M13 closed)
 
 Same config: 64-sequence context, 28 experts per layer cold, peak 15.83 GiB, chunk 2048. The

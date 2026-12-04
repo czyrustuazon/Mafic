@@ -5,7 +5,7 @@
 //! generation throughput (S_PP, S_TG) like llama-batched-bench.
 //!
 //! `--verify` instead checks correctness: each sequence's greedy tokens from the batched
-//! run must match running that sequence alone. Batches below the GEMM threshold (24 rows)
+//! run must match running that sequence alone. Batches below the GEMM threshold (4 rows)
 //! use the same GEMV kernels per row as a single sequence, so they must match exactly;
 //! larger batches use the tensor-core GEMM (f16 inputs), so near-tie flips are possible.
 //!
@@ -25,7 +25,7 @@ use std::time::Instant;
 
 use vulkan_llm_gguf::tokenizer::Tokenizer;
 use vulkan_llm_gguf::GgufFile;
-use vulkan_llm_graph::{argmax, Model, ModelConfig, Session, SessionConfig};
+use vulkan_llm_graph::{argmax, gemm_min_tokens, Model, ModelConfig, Session, SessionConfig};
 use vulkan_llm_kernels::profile::KernelProfiles;
 use vulkan_llm_runtime::{parse_size, validation_issue_count, DeviceContext};
 
@@ -134,8 +134,8 @@ fn main() -> Result<()> {
                     Some(i) => eprintln!("  B={b} seq {s}: first difference at token {i}"),
                 }
             }
-            // Below the GEMM threshold (24 rows) every row runs the same GEMV as alone.
-            let exact_expected = b < 24;
+            // Below the GEMM threshold every row runs the same GEMV as alone.
+            let exact_expected = (b as u32) < gemm_min_tokens(coopmat);
             let ok = matched == b || !exact_expected;
             all_ok &= ok;
             if json {

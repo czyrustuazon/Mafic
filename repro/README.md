@@ -78,25 +78,29 @@ Measured on an RTX 4090 (driver 610.60, fingerprint `10de:2684:988f0000`), i9-14
 
 | Suite | B | Prefill (PP) | Decode (TG) |
 |---|---|---|---|
-| `8b` (full VRAM, 6.3 GiB peak) | 1 | 3646 | 124 |
-| | 8 | 5038 | 225 |
-| | 16 | 5043 | 239 |
-| | 32 | 4973 | 1104 |
-| `30b-16g` (16 GiB budget, 15.83 GiB peak, 28 of 128 experts per layer in host memory) | 1 | 2125 | 136 |
-| | 8 | 5421 | 292 |
-| | 16 | 8507 | 343 |
-| | 32 | 8475 | 755 |
-| | 64 | 8474 | 1172 |
+| `8b` (full VRAM, 6.3 GiB peak) | 1 | 3866 | 122 |
+| | 8 | 4821 | 467 |
+| | 16 | 4924 | 848 |
+| | 32 | 4891 | 1575 |
+| `30b-16g` (16 GiB budget, 15.83 GiB peak, 28 of 128 experts per layer in host memory) | 1 | 2145 | 138 |
+| | 8 | 5388 | 361 |
+| | 16 | 8475 | 541 |
+| | 32 | 8480 | 823 |
+| | 64 | 8450 | 1238 |
+
+Re-recorded on 2026-12-04 after batched decode moved to the split-K tensor-core GEMM. The
+first bands (2026-12-03) had decode at 225 / 239 / 1104 (8b, B=8/16/32) and 292 / 343 / 755 /
+1172 (30b-16g, B=8–64).
 
 **Variance.** Within one session the three runs agree to within about 2%. Between sessions
-on the same machine the 30B suite drifted more. Two later sessions on 2026-12-03 measured
-0.88–0.95× of these numbers in every row, and the 8B suite measured 0.98–0.99×. The bands are
-from the fastest session, which matches the M13 measurements of 2026-11-29 to within 5%. The
-15% tolerance covers this drift. If you are near the bottom of the band, close background GPU
-users and re-run.
+on the same machine the 30B suite drifted more: two sessions on 2026-12-03 measured
+0.88–0.95× of that day's band in every row, and the 8B suite 0.98–0.99×. The 15% tolerance
+covers this drift. If you are near the bottom of the band, close background GPU users and
+re-run.
 
-Decode jumps at B=32 because from 24 rows up, batched decode runs on the tensor-core GEMM
-instead of per-row GEMVs.
+From 4 rows, the dense projections and the LM head run on the tensor-core GEMM, which splits
+K across workgroups when the rows are few. From 16 rows, the MoE experts run on it too.
+Below that, decode uses per-row GEMVs.
 
 The `30b-16g` rows are the M13 result: the model is 17.3 GiB of weights, and the experts that
 don't fit the 16 GiB budget stay in pinned host memory. See

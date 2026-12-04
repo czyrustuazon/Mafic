@@ -6,7 +6,7 @@
 
 use anyhow::{ensure, Context, Result};
 use vulkan_llm_runtime::{
-    shader, shared_memory_bytes, BufferRange, DescriptorArena, DeviceContext, KernelDesc, Pipeline,
+    shader, shared_memory_bytes, AsRange, BufferRange, DescriptorArena, DeviceBuffer, DeviceContext, KernelDesc, MemClass, Pipeline,
     Recorder, SUBGROUP_SIZE,
 };
 
@@ -117,10 +117,19 @@ pub const GEMV_NCOL: u32 = 4;
 /// Dense GEMVs over several columns use [`GEMV_NCOL`] columns per workgroup only when the
 /// weights are at least this large (well beyond the 4090's 72 MB L2).
 pub const GEMV_MULTI_MIN_BYTES: u64 = 128 << 20;
-/// `gemm_q_*` / `gemm_qcm_*` interface: bindings W, A, C, G, Map; push m, n, k, x_div,
-/// grouped, accumulate, use_map.
-const GEMM_BUFFERS: u32 = 5;
-const GEMM_PUSH_BYTES: u32 = 28;
+/// `gemm_q_*` / `gemm_qcm_*` interface: bindings W, A, C, G, Map, Part; push m, n, k, x_div,
+/// grouped, accumulate, use_map, ksplit (the scalar GEMM ignores Part and ksplit).
+const GEMM_BUFFERS: u32 = 6;
+const GEMM_PUSH_BYTES: u32 = 32;
+
+/// Dense tensor-core GEMMs with fewer workgroups than this split K across workgroups
+/// (`gemm_qcm` ksplit + `splitk_reduce`). At m = 8–16 rows (batched decode) a 512-wide
+/// projection is otherwise 4 workgroups on a 128-SM GPU.
+const SPLITK_TARGET_WGS: u32 = 256;
+/// Split-K partials scratch, owned by [`Ops`] (counted in the session's VRAM estimate).
+pub const SPLITK_SCRATCH_BYTES: u64 = 8 << 20;
+/// Caps the K split (1 disables split-K; experiments).
+const SPLITK_ENV: &str = "VULKAN_LLM_SPLITK";
 
 /// M13 expert residency for one MoE projection pass (shaders/emap.glsl): `map` holds the
 /// layer's `n_expert` u32 entries (index in the bound weights, bit 31 = cold) and `pass`
@@ -203,12 +212,17 @@ pub struct Ops<'a> {
     swiglu_fused: Pipeline<'a>,
     /// Prefill GEMM per weight type: [dense tile, grouped (MoE) tile].
     gemm_q: [[Pipeline<'a>; 2]; 3],
-    /// Tensor-core prefill GEMM per weight type, [dense 64Ã—128, grouped 32Ã—128], when the device has
-    /// cooperative matrices; used instead of `gemm_q` for dense and grouped.
-    gemm_cm: Option<[[Pipeline<'a>; 2]; 3]>,
+    /// Tensor-core prefill GEMM per weight type, [dense 32×128, grouped 32×128, dense
+    /// split-K], when the device has cooperative matrices; used instead of `gemm_q`.
+    gemm_cm: Option<[[Pipeline<'a>; 3]; 3]>,
     moe_group: Pipeline<'a>,
     /// KV kernels use an f16 cache ([`Ops::enable_kv_f16`]).
     kv_f16: bool,
+    /// Dense split-K for the tensor-core GEMM: reduce kernel, partials scratch (tensor-core
+    /// devices only), and the cap on slices ([`SPLITK_ENV`]).
+    splitk_reduce: Pipeline<'a>,
+    splitk_buf: Option<DeviceBuffer<'a>>,
+    splitk_max: u32,
 }
 
 fn qi(q: QType) -> usize {
@@ -299,17 +313,39 @@ impl<'a> Ops<'a> {
             gemm_q: [gq("gemm_q_f32")?, gq("gemm_q_q4k")?, gq("gemm_q_q6k")?],
             gemm_cm: if ctx.coopmat_f16 {
                 let p = |name: &str| pipeline(ctx, name, GEMM_BUFFERS, GEMM_PUSH_BYTES, &[], true, 256);
+                // Spec constant 0 = SPLITK (gemm_qcm.glsl).
+                let s = |name: &str| pipeline(ctx, name, GEMM_BUFFERS, GEMM_PUSH_BYTES, &[(0, 1)], true, 256);
                 Some([
-                    [p("gemm_qcm_f32")?, p("gemm_qcm_g_f32")?],
-                    [p("gemm_qcm_q4k")?, p("gemm_qcm_g_q4k")?],
-                    [p("gemm_qcm_q6k")?, p("gemm_qcm_g_q6k")?],
+                    [p("gemm_qcm_f32")?, p("gemm_qcm_g_f32")?, s("gemm_qcm_f32")?],
+                    [p("gemm_qcm_q4k")?, p("gemm_qcm_g_q4k")?, s("gemm_qcm_q4k")?],
+                    [p("gemm_qcm_q6k")?, p("gemm_qcm_g_q6k")?, s("gemm_qcm_q6k")?],
                 ])
             } else {
                 None
             },
             moe_group: pipeline(ctx, "moe_group", 2, 16, &[], false, 1024)?,
             kv_f16: false,
+            splitk_reduce: ew("splitk_reduce", 2, 12)?,
+            splitk_buf: if ctx.coopmat_f16 {
+                Some(DeviceBuffer::new_class(ctx, SPLITK_SCRATCH_BYTES, MemClass::Activations)?)
+            } else {
+                None
+            },
+            splitk_max: std::env::var(SPLITK_ENV).ok().and_then(|v| v.parse().ok()).unwrap_or(64),
         })
+    }
+
+    /// K slices for a dense tensor-core GEMM: enough to reach [`SPLITK_TARGET_WGS`]
+    /// workgroups, dividing K into whole 256-value blocks, with partials fitting the scratch.
+    fn ksplit(&self, m: u32, n: u32, k: u32, cfg: GemmConfig) -> u32 {
+        let Some(buf) = &self.splitk_buf else { return 1 };
+        let wgs = n.div_ceil(cfg.bn) * m.div_ceil(cfg.bm);
+        let want = (SPLITK_TARGET_WGS / wgs.max(1)).min(self.splitk_max);
+        let nb = k / QK as u32;
+        (2..=want.min(nb))
+            .filter(|&s| nb % s == 0 && u64::from(s) * u64::from(m) * u64::from(n) * 4 <= buf.size)
+            .max()
+            .unwrap_or(1)
     }
 
     pub fn gemv_configs(&self) -> GemvConfigs {
@@ -821,12 +857,35 @@ impl<'a> Ops<'a> {
             (None, Some(_)) => (&self.gemm_q[qi(q)][1], GEMM_Q_GROUPED),
         };
         let (g, experts) = groups.unwrap_or((w, 0));
-        let set = arena.bind(p, &[w, a, c, g, emap.map_or(w, |e| e.map)])?;
+        // Dense tensor-core GEMMs with few workgroups split K (small m: batched decode).
+        let ks = if groups.is_none() && self.gemm_cm.is_some() { self.ksplit(m, n, k, cfg) } else { 1 };
+        let p = match (&self.gemm_cm, ks > 1) {
+            (Some(cm), true) => &cm[qi(q)][2],
+            _ => p,
+        };
+        let part = match (&self.splitk_buf, ks > 1) {
+            (Some(b), true) => b.whole(),
+            _ => w,
+        };
+        let set = arena.bind(p, &[w, a, c, g, emap.map_or(w, |e| e.map), part])?;
         let grid = match groups {
-            None => [n.div_ceil(cfg.bn), m.div_ceil(cfg.bm), 1],
+            None => [n.div_ceil(cfg.bn), m.div_ceil(cfg.bm), ks],
             Some(_) => [n.div_ceil(cfg.bn), moe_tile_cap(m, experts, self.grouped_bm()), 1],
         };
-        rec.dispatch(p, set, grid, &push(&[m, n, k, x_div, experts, accumulate as u32, emap.map_or(0, |e| e.pass as u32)]))
+        let pass = emap.map_or(0, |e| e.pass as u32);
+        if ks == 1 {
+            return rec.dispatch(p, set, grid, &push(&[m, n, k, x_div, experts, accumulate as u32, pass, 1]));
+        }
+        // Partials → barrier → reduce into C → barrier: the scratch is shared by every
+        // split GEMM, and callers record independent GEMMs (q, k, v) without barriers, so
+        // the trailing barrier keeps the next split GEMM off the partials being reduced.
+        rec.dispatch(p, set, grid, &push(&[m, n, k, x_div, experts, 0, pass, ks]))?;
+        rec.barrier();
+        let mn = m * n;
+        let set = arena.bind(&self.splitk_reduce, &[part, c])?;
+        rec.dispatch(&self.splitk_reduce, set, [ew_groups(mn), 1, 1], &push(&[mn, ks, accumulate as u32]))?;
+        rec.barrier();
+        Ok(())
     }
 
     /// Rows per grouped-GEMM tile (the tile list from moe_group must match the GEMM used).
