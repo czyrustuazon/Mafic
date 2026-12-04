@@ -6,3 +6,5 @@
 # SPIR-V is a build artifact (embedded via build.rs, tracked by spv_hash); local disassembly scratch only:
 /shaders/spv/
 *.pdb
+# Per-run repro reports (the expected bands live in repro/manifest.json)
+/repro/out/

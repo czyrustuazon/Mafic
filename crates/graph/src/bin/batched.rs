@@ -11,8 +11,12 @@
 //!
 //! Usage: vulkan-llm-batched --model M [--vram-budget 16G] [--npp 128] [--ntg 128]
 //!        [--npl 1,8,16,32] [--batch 2048] [--kv-f32] [--verify] [--no-coopmat] [--profile]
+//!        [--json]
 //!
 //! `--profile` prints the per-dispatch GPU time of 4 batched decode steps per B instead.
+//!
+//! `--json` prints one JSON object per line on stdout instead of the table (read by
+//! `vulkan-llm-repro`): a `setup` record, then one `row` (or `verify`) record per B.
 //!
 //! `--batch` is the prefill chunk (tokens per forward call), like llama.cpp's `-ub`.
 
@@ -32,7 +36,7 @@ fn main() -> Result<()> {
     let (mut model_path, mut budget, mut npp, mut ntg) = (None, None, 128usize, 128usize);
     let mut npl: Vec<usize> = vec![1, 8, 16, 32];
     let (mut verify, mut coopmat, mut max_batch, mut kv_f16) = (false, true, 2048u32, true);
-    let mut profile = false;
+    let (mut profile, mut json) = (false, false);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = || args.next().with_context(|| format!("{a} needs a value"));
@@ -47,6 +51,7 @@ fn main() -> Result<()> {
             "--batch" => max_batch = val()?.parse()?,
             "--kv-f32" => kv_f16 = false,
             "--profile" => profile = true,
+            "--json" => json = true,
             other => bail!("unknown argument {other:?}"),
         }
     }
@@ -68,6 +73,21 @@ fn main() -> Result<()> {
     eprintln!("{}", ctx.memory_report());
     if model.plan.cold > 0 {
         eprintln!("residency: {} of {} experts per layer cold (pinned host memory)", model.plan.cold, model.cfg.n_expert);
+    }
+    if json {
+        let setup = serde_json::json!({
+            "kind": "setup",
+            "device": ctx.device_name().to_string_lossy(),
+            "slug": ctx.slug(),
+            "fingerprint": ctx.fingerprint(),
+            "budget_bytes": ctx.memory.budget(),
+            "vram_bytes": ctx.memory.used(),
+            "cold_experts": model.plan.cold,
+            "n_expert": model.cfg.n_expert,
+            "profile_rows": profiles.len(),
+            "profile_stale": profiles.stale,
+        });
+        println!("{setup}");
     }
 
     // Prefill B sequences, then `steps` batched decode steps; returns per-sequence tokens
@@ -118,6 +138,14 @@ fn main() -> Result<()> {
             let exact_expected = b < 24;
             let ok = matched == b || !exact_expected;
             all_ok &= ok;
+            if json {
+                let rec = serde_json::json!({
+                    "kind": "verify", "b": b, "matched": matched, "tokens": steps + 1,
+                    "exact_expected": exact_expected,
+                });
+                println!("{rec}");
+                continue;
+            }
             println!(
                 "verify B={b}: {matched}/{b} sequences identical to running alone ({} tokens each){}",
                 steps + 1,
@@ -156,12 +184,26 @@ fn main() -> Result<()> {
     }
     // Swaps: M13 expert swaps during the row's prefill + decode (count, ms; included in the
     // times).
-    println!("|    PP |     TG |    B |   T_PP s | S_PP t/s |   T_TG s | S_TG t/s |      swaps |");
-    println!("|-------|--------|------|----------|----------|----------|----------|------------|");
+    if !json {
+        println!("|    PP |     TG |    B |   T_PP s | S_PP t/s |   T_TG s | S_TG t/s |      swaps |");
+        println!("|-------|--------|------|----------|----------|----------|----------|------------|");
+    }
     for &b in &npl {
         let before = sess.res_stats;
         let (_, t_pp, t_tg) = run(&mut sess, b, ntg)?;
         let after = sess.res_stats;
+        if json {
+            let rec = serde_json::json!({
+                "kind": "row", "b": b, "npp": npp, "ntg": ntg,
+                "pp_tok_s": (b * npp) as f64 / t_pp,
+                "tg_tok_s": (b * ntg) as f64 / t_tg,
+                "swaps": after.swaps - before.swaps,
+                "peak_vram_bytes": ctx.memory.peak(),
+            });
+            println!("{rec}");
+            ctx.memory_check()?;
+            continue;
+        }
         println!(
             "| {npp:>5} | {ntg:>6} | {b:>4} | {t_pp:>8.3} | {:>8.1} | {t_tg:>8.3} | {:>8.1} | {:>5} {:>4.0}ms |",
             (b * npp) as f64 / t_pp,

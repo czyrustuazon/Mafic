@@ -7,6 +7,7 @@ members = [
     "crates/kernels",
     "crates/gguf",
     "crates/serve",
+    "crates/repro",
 ]
 
 [workspace.package]

@@ -1,0 +1,117 @@
+{
+  "schema": 1,
+  "about": "M15 repro bundle. Each suite runs vulkan-llm-batched (llama-batched-bench style: B sequences, 128 prompt tokens each, then 128 batched decode steps) after a correctness check, and compares the median of the runs with the band measured on the same device. 30b-16g is the M13 headline: Qwen3-Coder-30B-A3B held under a 16 GiB VRAM budget, with the experts that don't fit kept in pinned host memory.",
+  "models": {
+    "qwen3-8b": {
+      "file": "Qwen3-8B-Q4_K_M.gguf",
+      "bytes": 5027783488,
+      "sha256": "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785",
+      "url": "https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/7c41481f57cb95916b40956ab2f0b139b296d974/Qwen3-8B-Q4_K_M.gguf"
+    },
+    "qwen3-coder-30b-a3b": {
+      "file": "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf",
+      "bytes": 18556689568,
+      "sha256": "fadc3e5f8d42bf7e894a785b05082e47daee4df26680389817e2093056f088ad",
+      "url": "https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF/resolve/b17cb02dd882d5b6ab62fc777ad2995f19668350/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"
+    }
+  },
+  "suites": [
+    {
+      "name": "8b",
+      "model": "qwen3-8b",
+      "about": "Qwen3-8B, fully in VRAM (any Vulkan 1.3 GPU with 8 GB or more)",
+      "verify": [
+        "--npl",
+        "4,8",
+        "--ntg",
+        "32",
+        "--verify"
+      ],
+      "bench": [
+        "--npl",
+        "1,8,16,32"
+      ]
+    },
+    {
+      "name": "30b-16g",
+      "model": "qwen3-coder-30b-a3b",
+      "about": "Qwen3-Coder-30B-A3B under a 16 GiB VRAM budget, M13 headline (needs a GPU with more than 16 GiB free and about 4 GiB of pinned host RAM)",
+      "verify": [
+        "--vram-budget",
+        "16G",
+        "--npl",
+        "8",
+        "--ntg",
+        "32",
+        "--verify"
+      ],
+      "bench": [
+        "--vram-budget",
+        "16G",
+        "--npl",
+        "1,8,16,32,64"
+      ]
+    }
+  ],
+  "bands": {
+    "nvidia-geforce-rtx-4090-2684": {
+      "device": "NVIDIA GeForce RTX 4090",
+      "fingerprint": "10de:2684:988f0000",
+      "measured": "2026-12-04",
+      "host": "i9-14900KF, PCIe 4.0 x16, Windows 11",
+      "tolerance": 0.15,
+      "runs": 3,
+      "suites": {
+        "30b-16g": [
+          {
+            "b": 1,
+            "pp": 2124.5,
+            "tg": 136.3
+          },
+          {
+            "b": 8,
+            "pp": 5420.5,
+            "tg": 292.0
+          },
+          {
+            "b": 16,
+            "pp": 8506.6,
+            "tg": 343.1
+          },
+          {
+            "b": 32,
+            "pp": 8475.4,
+            "tg": 755.1
+          },
+          {
+            "b": 64,
+            "pp": 8473.7,
+            "tg": 1171.6
+          }
+        ],
+        "8b": [
+          {
+            "b": 1,
+            "pp": 3645.7,
+            "tg": 123.7
+          },
+          {
+            "b": 8,
+            "pp": 5037.9,
+            "tg": 224.6
+          },
+          {
+            "b": 16,
+            "pp": 5043.1,
+            "tg": 239.4
+          },
+          {
+            "b": 32,
+            "pp": 4973.3,
+            "tg": 1104.0
+          }
+        ]
+      }
+    }
+  }
+}
