@@ -317,7 +317,8 @@ Copy to issues or `.task.md` as you go.
 - [x] M12 copy/compute overlap (2026-11-28: transfer-queue copies + timeline semaphores, evenly spread streamed layers; 30B prefill at 16 GB 1196 → 2984 tok/s)
 - [x] Multi-sequence batched decode (2026-11-28: n_seq KV regions, prefill_multi / decode_batch, vulkan-llm-batched)
 - [x] M13 wedge benchmark, **closed 2026-11-29** ([profiling/m13-sweep](../profiling/m13-sweep/README.md)). Built from multi-sequence decode, per-expert residency, f16 KV + 2048-token chunks, async swaps, and the prefill GEMM rewrite. Compared at a matched 16 GB peak against the best fitting llama.cpp CUDA config per row, at any ubatch up to 4096 (`-ncmoe` 14–24). Prefill is **15.0 / 3.14 / 3.02 / 2.01 / 1.66×** at B=1/8/16/32/64 (target ≥ 1.5× met in every row). Decode is **1.51 / 1.31 / 1.23 / 5.3 / 5.1×**; best over all B is 1215 vs 282 tok/s = **4.3×** (target ≥ 1.3× met). Before the GEMM rewrite, llama.cpp at ub 4096 had cut B=64 prefill to 1.03×.
-- [ ] M14–M16 Serve + reproduce + AMD
+- [x] M14 serve (2026-12-03): `vulkan-llm-serve`, OpenAI `/v1/chat/completions` + `/v1/completions` with SSE streaming, chat template from GGUF metadata (minijinja), continuous batching over the session's sequence slots, host sampling
+- [ ] M15–M16 Reproduce + AMD
 - [ ] M17 GenAI baselines + napkin models → targets locked per modality
 - [ ] M18 op set v2 (conv, norms, non-causal flash attention, BF16/FP8)
 - [ ] M19 loaders v2 (safetensors, non-LLM GGUF, mmproj, LoRA, T5/CLIP tokenizers)

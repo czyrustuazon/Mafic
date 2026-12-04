@@ -197,7 +197,8 @@ pub struct Session<'a, 'm> {
     /// Single-token greedy decode, recorded once and resubmitted.
     dec_rec: Recorder<'a>,
     dec_arena: DescriptorArena<'a>,
-    dec_ready: bool,
+    /// The reusable decode command buffer is recorded (Some), and whether it copies logits.
+    dec_ready: Option<bool>,
     /// M12: transfer-queue copies of streamed expert layers (None without a dedicated
     /// transfer family: copies then run inline on the compute queue) and the compute
     /// stream's timeline, signalled at each split.
@@ -393,7 +394,7 @@ impl<'a, 'm> Session<'a, 'm> {
             arena: DescriptorArena::new(ctx),
             dec_rec: Recorder::new(ctx)?,
             dec_arena: DescriptorArena::new(ctx),
-            dec_ready: false,
+            dec_ready: None,
             copyq: CopyQueue::new(ctx)?,
             csem: Timeline::new(ctx)?,
             res,
@@ -542,16 +543,36 @@ impl<'a, 'm> Session<'a, 'm> {
     /// One decode step for several sequences at once: `rows` = (sequence, token), each
     /// sequence at most once. Returns the greedy next token per row.
     pub fn decode_batch(&mut self, rows: &[(u32, u32)]) -> Result<Vec<u32>> {
+        self.decode_rows(rows, false)?;
+        Ok(self.g.next.as_slice::<u32>()[..rows.len()].to_vec())
+    }
+
+    /// [`Self::decode_batch`] that also returns each row's logits (`rows.len()` × vocab, row
+    /// major), for host-side sampling.
+    pub fn decode_batch_logits(&mut self, rows: &[(u32, u32)]) -> Result<Vec<f32>> {
+        self.decode_rows(rows, true)?;
+        let t = Instant::now();
+        let out = self.last_logits(rows.len()).to_vec();
+        self.last_host_ms.2 = t.elapsed().as_secs_f64() * 1e3;
+        Ok(out)
+    }
+
+    /// Logits of the first `rows` output rows of the last call that copied logits
+    /// (`rows` × vocab, row major).
+    pub fn last_logits(&self, rows: usize) -> &[f32] {
+        &self.g.logits_host.as_slice::<f32>()[..rows * self.g.model.cfg.vocab as usize]
+    }
+
+    fn decode_rows(&mut self, rows: &[(u32, u32)], want_logits: bool) -> Result<()> {
         ensure!(!rows.is_empty() && rows.len() <= self.g.cfg.max_batch as usize, "decode_batch: 1..=max_batch rows");
         let mut seen = vec![false; self.g.cfg.n_seq as usize];
         for &(s, _) in rows {
             ensure!((s as usize) < seen.len() && !std::mem::replace(&mut seen[s as usize], true), "decode_batch: sequence {s} twice or out of range");
         }
-        let gpu = self.run_chunk(rows, (0..rows.len() as u32).collect(), false)?;
+        self.last_host_ms = (0.0, 0.0, 0.0);
+        let gpu = self.run_chunk(rows, (0..rows.len() as u32).collect(), want_logits)?;
         self.last_gpu_ns = Some(gpu);
-        let next = self.g.next.as_slice::<u32>()[..rows.len()].to_vec();
-        self.swap_step()?;
-        Ok(next)
+        self.swap_step()
     }
 
     /// Record, submit and wait for one chunk of `rows` = (sequence, token); `out_rows` are
@@ -857,19 +878,28 @@ impl<'a, 'm> Session<'a, 'm> {
             let l = self.forward(&[token])?;
             return Ok(argmax(&l));
         }
+        self.decode_one(0, token, false)
+    }
+
+    /// Feed one token to sequence `seq` through the reusable decode command buffer (as
+    /// [`Self::decode_greedy`]) and return the greedy next token. `want_logits`: also copy
+    /// the logits to the host ([`Self::last_logits`]); switching it re-records the buffer.
+    pub fn decode_one(&mut self, seq: u32, token: u32, want_logits: bool) -> Result<u32> {
         let t0 = Instant::now();
-        let lay = self.layout(&[(0, token)], vec![0])?;
-        if !self.dec_ready {
+        let lay = self.layout(&[(seq, token)], vec![0])?;
+        if self.dec_ready != Some(want_logits) {
+            // Recording depends on t (= 1) only: the sequence comes in through the
+            // position / KV-base buffers written by `layout`.
             self.dec_arena.reset()?;
             self.dec_rec.begin_reusable()?;
-            self.g.record(&mut self.dec_rec, &mut self.dec_arena, &lay, false, None)?;
+            self.g.record(&mut self.dec_rec, &mut self.dec_arena, &lay, want_logits, None)?;
             self.dec_rec.end()?;
-            self.dec_ready = true;
+            self.dec_ready = Some(want_logits);
         }
         let t1 = Instant::now();
         self.last_gpu_ns = self.dec_rec.resubmit_wait()?;
         let t2 = Instant::now();
-        self.seq_pos[0] += 1;
+        self.seq_pos[seq as usize] += 1;
         self.pos = self.seq_pos[0];
         let next = self.g.next.as_slice::<u32>()[0];
         self.last_host_ms = ((t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3);

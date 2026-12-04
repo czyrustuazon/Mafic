@@ -3,6 +3,19 @@ name = "vulkan-llm-serve"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "vulkan-llm-serve"
+path = "src/main.rs"
+
 [dependencies]
 anyhow.workspace = true
+env_logger.workspace = true
 log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+minijinja = { version = "2", features = ["loop_controls", "json"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+vulkan-llm-gguf = { path = "../gguf" }
+vulkan-llm-graph = { path = "../graph" }
+vulkan-llm-kernels = { path = "../kernels" }
+vulkan-llm-runtime = { path = "../runtime" }
