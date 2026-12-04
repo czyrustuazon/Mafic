@@ -332,6 +332,13 @@ Copy to issues or `.task.md` as you go.
   - The GEMV x chunk and the prefill-attention KV tile shrink to fit 32 KiB devices (the 680M).
   - Allocation size is checked. Verified on the 4090 by emulating 32 KiB / 2 GiB limits.
   - Owed: running it on the 680M, a mid-range AMD RDNA card and an Intel Arc. Add `intel` / `8086` to `VULKAN_LLM_PREFER_VENDOR` (today it accepts only `amd` and `nvidia`). The W7900 run moves to R4.
+- [ ] **Public write-up: our numbers vs CUDA** (added 2026-12-03; write once the M16 numbers are in). One post, linked from the README, for the v1.0 "strangers run your binary without CUDA" signal:
+  - **Headline:** the M13 result. Qwen3-30B-A3B under a 16 GB cap vs the best fitting llama.cpp CUDA config per row (prefill 1.66–15×, decode 1.23–5.3×, best decode 4.3×), with charts.
+  - **Same binary on other vendors:** M16 rows for the RX 9060 XT 16GB, the Intel Arc and the 680M (8B and 30B-A3B tok/s at each card's real VRAM), next to the 4090.
+  - **Method:** matched peak VRAM, how the best llama.cpp config was chosen (`-ncmoe` / ubatch sweep), model hashes, driver versions. Link [profiling/m13-sweep](../profiling/m13-sweep/README.md) and the M15 repro bundle so readers can rerun it.
+  - **Honest gaps:** full-VRAM prefill still behind CUDA, batched decode at B=8–16 at full VRAM, Linux repro status. Same honesty rule as RESULTS.
+  - **Why it matters:** local AI on affordable cards from any vendor, no CUDA install.
+  - Publish where local-AI users read (r/LocalLLaMA, Hacker News). The repo must be public with a license first.
 - [ ] M17 GenAI baselines + napkin models → targets locked per modality
 - [ ] M18 op set v2 (conv, norms, non-causal flash attention, BF16/FP8)
 - [ ] M19 loaders v2 (safetensors, non-LLM GGUF, mmproj, LoRA, T5/CLIP tokenizers)
