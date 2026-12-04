@@ -5,6 +5,8 @@
 //! Each shape is checked against the scalar FP32 GEMM (relative error of the whole output,
 //! which on the tensor-core path reflects the f16 inputs).
 //!
+//! GEMMQ_NOCHECK=1 skips the error check (kernel experiments).
+//!
 //! Usage: vulkan-llm-gemmq [--m 512] [--runs 20] [--filter SUBSTR] [--scalar]
 
 use anyhow::{bail, ensure, Context, Result};
@@ -114,7 +116,9 @@ fn main() -> Result<()> {
             den += (*w as f64).powi(2);
         }
         let rel = (num / den.max(1e-30)).sqrt();
-        ensure!(rel.is_finite() && rel < 1e-2, "{label}: relative error {rel:.2e}");
+        if std::env::var_os("GEMMQ_NOCHECK").is_none() {
+            ensure!(rel.is_finite() && rel < 1e-2, "{label}: relative error {rel:.2e}");
+        }
         times.sort_by(f64::total_cmp);
         let ms = times[times.len() / 2] / 1e6;
         total_ms += ms;

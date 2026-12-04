@@ -18,7 +18,12 @@
 //
 // Weights per slab: Q4_K: one 32-byte qs chunk per row (low nibbles → first 32 values, high
 // → last 32), two threads per row, one uvec4 each. Q6_K: 32 values per thread from 16-byte
-// runs of ql / qh (blocks are 210 bytes, so runs are read as 5 words + shift).
+// runs of ql / qh (blocks are 210 bytes, so runs are read as 5 words + shift), loaded once
+// per two slabs (see the Q6_K section).
+//
+// Keep the coopmat ops out of branches: making the MMAs (or the epilogue) conditional on a
+// subgroup-uniform flag (skipping the all-padding row half of a partly filled MoE tile),
+// even one from subgroupAny(), took every shape, dense ones included, to ~16 TFLOP/s.
 //
 // The result leaves through a 16 × 16 staging area per subgroup (rows can be scattered by
 // the grouping, and accumulate reads C).
@@ -164,9 +169,34 @@ void convert_b(uint k0, uint n0, uint e, uint nb) {
     }
 }
 #elif QTYPE == 14
-uvec4 rb_l0, rb_l1, rb_hq; // 16 bytes each: ql run (group 2gp), ql run (2gp+1), qh run
-float rb_s0, rb_s1;        // d · scale of the two groups
+// Staging works per 128-value half (two slabs, gp = 0 and 1), whose slabs use the same ql /
+// qh bytes (low vs high nibbles, qh bits 0–3 vs 4–7): the raw half is loaded once, both
+// slabs are converted together when gp = 0 is due (gp = 1 waits packed in pb2), and the next
+// half's loads go out when gp = 1 is due, two slabs ahead of their use (4090, m = 2048,
+// 8B ffn_down: 55 TFLOP/s with all of it loaded per slab, 62 loading once per half, 64
+// two slabs ahead; 76 with no weight loads at all, Q4_K 80).
+//
+// Tried and slower: staging the raw half cooperatively (a warp loads one row's ql / qh /
+// scales as consecutive words, realigns with a shuffle, stores to a 16 KB shared buffer;
+// threads read their runs from there): 36 TFLOP/s, correct, and not explained by occupancy,
+// bank conflicts, the shuffle or load latency (each ruled out separately); its binary was
+// 49 KB against 30 KB here.
+uvec4 rb_l0, rb_l1, rb_hq; // 16 bytes each: ql run (groups 0/2), ql run (1/3), qh run
+uvec2 rb_sc;               // the half's 8 scale bytes
+float rb_d;
 bool rb_ok;
+f16vec2 pb2[16];           // the gp = 1 slab, packed
+
+// 8 bytes starting at an even byte `off`.
+uvec2 load8(uint off) {
+    const uint w = off >> 2, sh = (off & 3u) * 8u;
+    const uint x0 = wq[w], x1 = wq[w + 1u];
+    if (sh == 0u) {
+        return uvec2(x0, x1);
+    }
+    const uint x2 = wq[w + 2u];
+    return uvec2((x0 >> sh) | (x1 << (32u - sh)), (x1 >> sh) | (x2 << (32u - sh)));
+}
 
 // 16 bytes starting at byte `off` (any alignment).
 uvec4 load16(uint off) {
@@ -180,21 +210,28 @@ uvec4 load16(uint off) {
                  (x2 >> sh) | (x3 << (32u - sh)), (x3 >> sh) | (x4 << (32u - sh)));
 }
 
-void load_b(uint tid, uint n0, uint k0, uint e, uint nb) {
+// Called with the slab about to be prefetched (kn): loads the raw half that is due next.
+void load_b(uint tid, uint n0, uint kn, uint e, uint nb) {
     const uint row = tid >> 1, part = tid & 1u;
     const uint gn = n0 + row;
     rb_ok = gn < n;
-    if (rb_ok) {
-        const uint b0 = ((e * n + gn) * nb + k0 / QK) * 210u;
-        const uint s64 = (k0 % QK) / 64u, h = s64 >> 1, gp = s64 & 1u;
-        // Values 128h + 32g + l, g ∈ {2gp, 2gp+1}, l ∈ [16 part, 16 part + 16).
+    const bool gp1 = ((kn / 64u) & 1u) != 0u;
+    const uint kt = gp1 ? kn + BK : kn; // first slab of the half to load
+    if (rb_ok && (gp1 ? kt < k : kn == 0u)) {
+        const uint b0 = ((e * n + gn) * nb + kt / QK) * 210u;
+        const uint h = (kt % QK) / 128u;
+        // Values 128h + 32g + l, g ∈ 0..3, l ∈ [16 part, 16 part + 16).
         rb_l0 = load16(b0 + 64u * h + 16u * part);
         rb_l1 = load16(b0 + 64u * h + 32u + 16u * part);
         rb_hq = load16(b0 + 128u + 32u * h + 16u * part);
-        const float d = unpackHalf2x16(q_byte(b0 + 208u) | (q_byte(b0 + 209u) << 8)).x;
-        rb_s0 = d * float(q6k_scale(b0, 8u * h + part + 4u * gp));
-        rb_s1 = d * float(q6k_scale(b0, 8u * h + part + 4u * gp + 2u));
+        rb_sc = load8(b0 + 192u + 8u * h);
+        const uint dw = b0 + 208u;
+        rb_d = unpackHalf2x16(wq[dw >> 2] >> ((dw & 2u) * 8u)).x;
     }
+}
+
+float q6_scale(uint i) { // signed scale byte i of the half
+    return float(bitfieldExtract(int(rb_sc[i >> 2]), int((i & 3u) * 8u), 8));
 }
 
 // Group 2gp → kk = l, group 2gp+1 → kk = 32 + l.
@@ -205,19 +242,28 @@ float q6v(uvec4 l, uvec4 hq, uint w, uint b, uint nsh, uint hsh, float s) {
     return s * float(int(lo | (hi << 4)) - 32);
 }
 
-void convert_b(uint k0, uint n0, uint e, uint nb) {
+void convert_b(uint kn, uint n0, uint e, uint nb) {
+    if (((kn / 64u) & 1u) != 0u) {
+        pb = pb2;
+        return;
+    }
     if (!rb_ok) {
         for (uint i = 0; i < 16u; ++i) {
             pb[i] = f16vec2(0.0);
+            pb2[i] = f16vec2(0.0);
         }
         return;
     }
-    const uint gp = ((k0 % QK) / 64u) & 1u;
-    const uint nsh = 4u * gp; // ql nibble: low for groups 0/1, high for 2/3
+    const uint part = gl_LocalInvocationID.x & 1u;
+    const float s0 = rb_d * q6_scale(part), s1 = rb_d * q6_scale(part + 2u);
+    const float s2 = rb_d * q6_scale(part + 4u), s3 = rb_d * q6_scale(part + 6u);
     for (uint w = 0; w < 4u; ++w) {
         for (uint b = 0; b < 4u; b += 2u) {
-            pb[2u * w + b / 2u] = f16vec2(q6v(rb_l0, rb_hq, w, b, nsh, 4u * gp, rb_s0), q6v(rb_l0, rb_hq, w, b + 1u, nsh, 4u * gp, rb_s0));
-            pb[8u + 2u * w + b / 2u] = f16vec2(q6v(rb_l1, rb_hq, w, b, nsh, 4u * gp + 2u, rb_s1), q6v(rb_l1, rb_hq, w, b + 1u, nsh, 4u * gp + 2u, rb_s1));
+            const uint i = 2u * w + b / 2u;
+            pb[i] = f16vec2(q6v(rb_l0, rb_hq, w, b, 0u, 0u, s0), q6v(rb_l0, rb_hq, w, b + 1u, 0u, 0u, s0));
+            pb[8u + i] = f16vec2(q6v(rb_l1, rb_hq, w, b, 0u, 2u, s1), q6v(rb_l1, rb_hq, w, b + 1u, 0u, 2u, s1));
+            pb2[i] = f16vec2(q6v(rb_l0, rb_hq, w, b, 4u, 4u, s2), q6v(rb_l0, rb_hq, w, b + 1u, 4u, 4u, s2));
+            pb2[8u + i] = f16vec2(q6v(rb_l1, rb_hq, w, b, 4u, 6u, s3), q6v(rb_l1, rb_hq, w, b + 1u, 4u, 6u, s3));
         }
     }
 }

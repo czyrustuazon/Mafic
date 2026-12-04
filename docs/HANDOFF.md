@@ -149,6 +149,19 @@ cargo test --release --workspace                                 # all CPU-refer
 - **Correctness.** Op tests green (`gemm_q_dense_and_grouped`, expert-map two passes). Tensor-core parity `--cpu` passes 3/3 on the 8B and on the 30B. The exact path (`--no-coopmat`) doesn't use this shader.
 - **Next for prefill:** Q6_K staging (55 vs 80 TFLOP/s dense), fuller MoE tiles (grouped 51 TFLOP/s), and small-N shapes (30B attn_k 27 TFLOP/s: only 4 × 16 workgroups; split-K would fill the GPU).
 
+**Q6_K GEMM staging + MoE tile probes (2026-12-03, uncommitted).** All numbers are `vulkan-llm-gemmq --m 2048` on an idle GPU.
+- **Cause.** The weight loads, not the ALU work or the 2-byte block alignment, limit Q6_K. Without the weight loads it runs at 76 TFLOP/s; with forced aligned loads it's unchanged.
+- **Change.** The two 64-value slabs of a 128-value half read the same ql/qh bytes (low vs high nibbles, qh bits 0–3 vs 4–7). So each half is now loaded once, with d and the 8 scale bytes in one go. Both slabs are converted together (the second waits in `pb2`), and the next half's loads go out two slabs ahead.
+- **Result.** Q6_K dense 55 → **64 TFLOP/s**: 8B ffn_down 3.75 → 3.21 ms, attn_v 55 → 64. MoE down Q6_K 44 → **51–53**. Q4_K is unchanged.
+- **End to end.** 8B prefill (846-token prompt, `--bench 5`): 3893 → **4140 tok/s** (+6.4%). The 30B couldn't load at full VRAM today: the WDDM budget was ~11.2 GB once loaded. At `--vram-budget 10G` it's copy-bound and unchanged (2040 vs 2055).
+- **Correctness.** Tensor-core parity `--cpu` passes on the 8B. Op tests are green, and the gemmq check passes (rel err 2.1e-4).
+- **Tried and dropped: cooperative Q6_K staging.** A warp loads one row's ql/qh/scales as consecutive words, realigns them with a shuffle, and stores them to a 16 KB shared buffer. Output was correct but ran at **36 TFLOP/s**. Occupancy, bank conflicts, the shuffle and load latency were each ruled out separately; the binary was 49 KB against 30 KB.
+- **Tried and dropped: skipping all-padding rows in MoE tiles.** Skipping the MMAs of a subgroup whose 16 rows are all padding (partly filled MoE tiles) took **every shape, dense included, to ~16 TFLOP/s**. That held even with a `subgroupAny()` flag: on this driver, coopmat ops must stay out of branches.
+- **MoE status.** The benchmark routing fills tiles to 89% at m = 2048 (67% at m = 512). gate+up at 70 TFLOP/s is at that ceiling, and down Q4_K is at ~62. Fuller tiles need variable tile heights.
+- **New tool.** `VULKAN_LLM_PIPELINE_STATS=1` enables VK_KHR_pipeline_executable_properties and prints each pipeline's driver statistics to stderr: registers, binary size, shared memory. On the 4090:
+  - gemm_qcm Q4_K: 92 registers, 31 KB shared.
+  - Q6_K: 128 registers, 2 workgroups per SM.
+
 **Speed work (2026-11-28).** Decode: 30B 128 → **219 tok/s** (llama.cpp CUDA 252), 8B 90 → 142. Prefill (warm, 498 tokens): 30B 378 → 3329, 8B 256 → 2318. Details are in the RESULTS "Decode speed pass", "Prefill GEMM" and "Prefill attention + tensor cores" rows.
 1. ✓ Host overhead 2.3 → 0.15 ms/token: `Session::decode_greedy` records once and resubmits (positions are read from buffers), with GPU argmax and HOST_CACHED readback.
 2. ✓ Q4_K GEMV rewrite (`gemv_q_q4k.comp`: lanes split K, x staged in shared memory). Fusions: QK-norm+RoPE+KV store (`qk_norm_rope`), gate|up concatenated at load (`GateUp::Fused`), RMS norm and SwiGLU folded into GEMV input (`ops::XIn`), residual add as GEMV accumulate.

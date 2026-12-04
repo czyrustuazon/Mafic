@@ -27,6 +27,9 @@ pub struct DeviceContext {
     pub storage_f16: bool,
     /// VK_EXT_memory_budget enabled (heap budget/usage queries).
     pub memory_budget_ext: bool,
+    /// VK_KHR_pipeline_executable_properties enabled (VULKAN_LLM_PIPELINE_STATS=1): every
+    /// compute pipeline prints the driver's statistics (registers, spills, ...) on stderr.
+    pub pipeline_stats: bool,
     /// M10 VRAM accounting and budget for every device-local allocation.
     pub memory: MemoryTracker,
     /// Present when `VULKAN_LLM_VALIDATION=1` and the validation layer is installed.
@@ -171,6 +174,12 @@ impl DeviceContext {
         if memory_budget_ext {
             device_exts.push(vk::EXT_MEMORY_BUDGET_NAME.as_ptr());
         }
+        let pipeline_stats = std::env::var_os("VULKAN_LLM_PIPELINE_STATS").is_some_and(|v| v == "1")
+            && has_device_extension(&instance, physical_device.handle, ash::khr::pipeline_executable_properties::NAME);
+        let mut exec_features = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default().pipeline_executable_info(true);
+        if pipeline_stats {
+            device_exts.push(ash::khr::pipeline_executable_properties::NAME.as_ptr());
+        }
 
         let device = unsafe {
             let info = vk::DeviceCreateInfo::default()
@@ -180,6 +189,7 @@ impl DeviceContext {
                 .push_next(&mut features12)
                 .push_next(&mut features11);
             let info = if coopmat_f16 { info.push_next(&mut coopmat_features) } else { info };
+            let info = if pipeline_stats { info.push_next(&mut exec_features) } else { info };
             instance
                 .create_device(physical_device.handle, &info, None)
                 .context("create logical device")?
@@ -211,6 +221,7 @@ impl DeviceContext {
             coopmat_f16,
             storage_f16,
             memory_budget_ext,
+            pipeline_stats,
             memory: MemoryTracker::new(u64::MAX),
             debug_messenger,
         };

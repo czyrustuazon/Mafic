@@ -123,17 +123,53 @@ impl<'a> Pipeline<'a> {
                 .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
                 .push_next(&mut required);
         }
+        let flags = if ctx.pipeline_stats { vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR } else { vk::PipelineCreateFlags::empty() };
         this.pipeline = unsafe {
             device
                 .create_compute_pipelines(
                     vk::PipelineCache::null(),
-                    &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(this.layout)],
+                    &[vk::ComputePipelineCreateInfo::default().flags(flags).stage(stage).layout(this.layout)],
                     None,
                 )
                 .map_err(|(_, e)| e)
                 .with_context(|| format!("create pipeline for {}", desc.shader.name))?[0]
         };
+        if ctx.pipeline_stats {
+            print_pipeline_stats(ctx, this.pipeline, desc);
+        }
         Ok(this)
+    }
+}
+
+/// Driver statistics of a pipeline's executables (VULKAN_LLM_PIPELINE_STATS=1), on stderr.
+fn print_pipeline_stats(ctx: &DeviceContext, pipeline: vk::Pipeline, desc: &KernelDesc) {
+    let ext = ash::khr::pipeline_executable_properties::Device::new(&ctx.instance, &ctx.device);
+    let info = vk::PipelineInfoKHR::default().pipeline(pipeline);
+    let Ok(execs) = (unsafe { ext.get_pipeline_executable_properties(&info) }) else {
+        return;
+    };
+    let spec: Vec<String> = desc.spec_constants.iter().map(|(id, v)| format!("{id}={v}")).collect();
+    for i in 0..execs.len() as u32 {
+        let ei = vk::PipelineExecutableInfoKHR::default().pipeline(pipeline).executable_index(i);
+        let Ok(stats) = (unsafe { ext.get_pipeline_executable_statistics(&ei) }) else {
+            continue;
+        };
+        let vals: Vec<String> = stats
+            .iter()
+            .map(|s| {
+                let name = s.name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let v = unsafe {
+                    match s.format {
+                        vk::PipelineExecutableStatisticFormatKHR::BOOL32 => s.value.b32.to_string(),
+                        vk::PipelineExecutableStatisticFormatKHR::INT64 => s.value.i64.to_string(),
+                        vk::PipelineExecutableStatisticFormatKHR::UINT64 => s.value.u64.to_string(),
+                        _ => s.value.f64.to_string(),
+                    }
+                };
+                format!("{name}={v}")
+            })
+            .collect();
+        eprintln!("[pipeline] {} [{}]: {}", desc.shader.name, spec.join(" "), vals.join(", "));
     }
 }
 
