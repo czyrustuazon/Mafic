@@ -38,6 +38,9 @@ struct Manifest {
     about: String,
     models: BTreeMap<String, ModelSpec>,
     suites: Vec<Suite>,
+    /// `--bringup` parity checks against the committed llama.cpp outputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parity: Option<Parity>,
     /// Device slug → expected numbers measured on that device.
     bands: BTreeMap<String, DeviceBand>,
 }
@@ -48,6 +51,18 @@ struct ModelSpec {
     bytes: u64,
     sha256: String,
     url: String,
+    /// VRAM the model needs fully resident (parity runs uncapped); smaller devices skip it.
+    #[serde(default)]
+    min_vram_gib: f64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Parity {
+    /// `vulkan-llm-parity` prompt arguments, one entry per `parity/out/<model>/p<i>.*.json`
+    /// (paths relative to the workspace root).
+    prompts: Vec<Vec<String>>,
+    /// Extra arguments per mode: tensor-core path, exact path.
+    modes: Vec<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -60,6 +75,9 @@ struct Suite {
     verify: Vec<String>,
     /// `vulkan-llm-batched` arguments for the throughput run.
     bench: Vec<String>,
+    /// Available VRAM the suite needs; smaller devices skip it.
+    #[serde(default)]
+    min_vram_gib: f64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -94,6 +112,8 @@ struct Args {
     record: bool,
     host: String,
     list: bool,
+    bringup: bool,
+    skip_tune: bool,
 }
 
 const DEFAULT_TOLERANCE: f64 = 0.10;
@@ -116,6 +136,8 @@ fn parse_args() -> Result<Args> {
         record: false,
         host: String::new(),
         list: false,
+        bringup: false,
+        skip_tune: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -136,11 +158,13 @@ fn parse_args() -> Result<Args> {
             "--record" => a.record = true,
             "--host" => a.host = val()?,
             "--list" => a.list = true,
+            "--bringup" => a.bringup = true,
+            "--skip-tune" => a.skip_tune = true,
             "-h" | "--help" => {
                 println!(
                     "usage: vulkan-llm-repro --models DIR [--models DIR2] [--model KEY=PATH] [--suite NAME[,NAME]] \
                      [--runs N] [--skip-hash] [--skip-verify] [--manifest PATH] [--report PATH] \
-                     [--record [--host TEXT]] [--list]"
+                     [--record [--host TEXT]] [--list] [--bringup [--skip-tune]]"
                 );
                 std::process::exit(0);
             }
@@ -180,13 +204,35 @@ fn run() -> Result<()> {
             .collect::<Result<_>>()?
     };
     let batched = sibling_exe("vulkan-llm-batched")?;
+    let dev = device_info()?;
+    println!(
+        "device: {} ({}, driver {}), {:.1} GiB VRAM available",
+        dev.name,
+        dev.slug,
+        dev.fingerprint,
+        dev.vram as f64 / GIB
+    );
+    // A bring-up on a device without a band records one.
+    let record = args.record || (args.bringup && !manifest.bands.contains_key(&dev.slug));
 
     let mut failed = false;
+    let mut bringup_report = Value::Null;
+    if args.bringup {
+        let (rep, ok) = bringup(&args, &manifest, &dev)?;
+        failed |= !ok;
+        bringup_report = rep;
+    }
+
     let mut suite_reports = Vec::new();
     let mut recorded: BTreeMap<String, Vec<BandRow>> = BTreeMap::new();
     let mut device: Option<Value> = None;
     for suite in selected {
         println!("\n=== suite {}: {}", suite.name, suite.about);
+        if suite.min_vram_gib * GIB > dev.vram as f64 {
+            println!("skipped: needs {:.1} GiB of VRAM, this device has {:.1} GiB available", suite.min_vram_gib, dev.vram as f64 / GIB);
+            suite_reports.push(json!({"suite": suite.name, "status": "skipped", "reason": "vram"}));
+            continue;
+        }
         let spec = manifest.models.get(&suite.model).with_context(|| format!("suite {} names unknown model {}", suite.name, suite.model))?;
         let model = match locate_and_check(&suite.model, spec, &args) {
             Ok(p) => p,
@@ -293,7 +339,7 @@ fn run() -> Result<()> {
                 println!("note: driver differs from the reference ({fingerprint} here, {} there)", d.fingerprint);
             }
         }
-        let (mut rows, ok) = judge(&measured, expected, tol, args.record);
+        let (mut rows, ok) = judge(&measured, expected, tol, record);
         for r in &mut rows {
             let b = r["b"].as_u64().unwrap_or(0) as usize;
             if let Some((pp, tg)) = per_b.get(&b) {
@@ -301,7 +347,7 @@ fn run() -> Result<()> {
                 r["runs_tg"] = json!(tg.iter().copied().map(round1).collect::<Vec<_>>());
             }
         }
-        let status = if args.record {
+        let status = if record {
             "recorded"
         } else if expected.is_none() {
             println!("no reference band for {slug} / {}: numbers reported, not judged", suite.name);
@@ -311,11 +357,11 @@ fn run() -> Result<()> {
         } else {
             "fail"
         };
-        if !ok && !args.record {
+        if !ok && !record {
             failed = true;
         }
         println!("suite {}: {}", suite.name, status.to_uppercase());
-        if args.record {
+        if record {
             recorded.insert(suite.name.clone(), measured.clone());
         }
         suite_reports.push(json!({
@@ -339,6 +385,7 @@ fn run() -> Result<()> {
         "runs": args.runs,
         "device": device,
         "suites": suite_reports,
+        "bringup": bringup_report,
         "result": if failed { "fail" } else { "pass" },
     });
     let slug = device.as_ref().and_then(|d| d["slug"].as_str()).unwrap_or("unknown").to_string();
@@ -352,7 +399,7 @@ fn run() -> Result<()> {
     std::fs::write(&report_path, serde_json::to_string_pretty(&report)? + "\n")?;
     println!("\nreport: {}", report_path.display());
 
-    if args.record && !recorded.is_empty() {
+    if record && !recorded.is_empty() {
         let d = device.as_ref().context("no device recorded")?;
         let entry = manifest.bands.entry(slug.clone()).or_insert_with(|| DeviceBand {
             device: String::new(),
@@ -449,6 +496,143 @@ fn run_batched(bin: &Path, model: &Path, args: &[String]) -> Result<(Vec<Value>,
     }
     let status = child.wait()?;
     Ok((recs, status.success()))
+}
+
+/// The device the runtime will pick (same selection rules and env vars as every tool).
+struct DeviceInfo {
+    name: String,
+    slug: String,
+    fingerprint: String,
+    /// VRAM available to us: the VK_EXT_memory_budget figure, or `VULKAN_LLM_VRAM_BUDGET`.
+    vram: u64,
+}
+
+fn device_info() -> Result<DeviceInfo> {
+    let ctx = vulkan_llm_runtime::DeviceContext::bootstrap().context("create the Vulkan device")?;
+    Ok(DeviceInfo {
+        name: ctx.device_name().to_string_lossy().into_owned(),
+        slug: ctx.slug(),
+        fingerprint: ctx.fingerprint(),
+        vram: ctx.memory.budget(),
+    })
+}
+
+/// One bring-up step: a sibling binary with arguments and extra environment.
+struct Step {
+    name: String,
+    bin: &'static str,
+    args: Vec<String>,
+    env: Vec<(&'static str, &'static str)>,
+}
+
+impl Step {
+    fn new(name: impl Into<String>, bin: &'static str, args: &[&str]) -> Self {
+        Self { name: name.into(), bin, args: args.iter().map(|s| s.to_string()).collect(), env: Vec::new() }
+    }
+}
+
+/// M16 bring-up of a new device: the checklist from docs/testing-amd.md as one command.
+/// Steps run in order and the rest continue after a failure; each logs to
+/// `repro/out/bringup-<slug>-<date>/NN-<step>.log`. Writes the device dossier and the
+/// autotune profile into `profiles/` (the files to commit).
+fn bringup(args: &Args, manifest: &Manifest, dev: &DeviceInfo) -> Result<(Value, bool)> {
+    let root = workspace_root();
+    let dir = root.join("repro/out").join(format!("bringup-{}-{}", dev.slug, today()));
+    std::fs::create_dir_all(&dir)?;
+    println!("\n=== bring-up of {} (logs in {})", dev.name, dir.display());
+
+    // Models present and fitting, smallest first (the smallest also runs under validation).
+    let mut models: Vec<(&String, &ModelSpec, PathBuf)> = Vec::new();
+    for (key, spec) in &manifest.models {
+        if spec.min_vram_gib * GIB > dev.vram as f64 {
+            println!("model {key}: skipped, needs {:.1} GiB of VRAM", spec.min_vram_gib);
+            continue;
+        }
+        match locate_and_check(key, spec, args) {
+            Ok(p) => models.push((key, spec, p)),
+            Err(e) => println!("model {key}: not used ({e:#})"),
+        }
+    }
+    models.sort_by_key(|m| m.1.bytes);
+
+    let mut steps = vec![
+        Step { env: vec![("VULKAN_LLM_VALIDATION", "1")], ..Step::new("smoke", "vulkan-llm-smoke", &[]) },
+        Step::new("dossier", "vulkan-llm-dossier", &[]),
+        Step { env: vec![("VULKAN_LLM_VALIDATION", "1")], ..Step::new("subgroup-reduce", "vulkan-llm-reduce", &[]) },
+    ];
+    if !args.skip_tune {
+        steps.push(Step::new("tune", "vulkan-llm-tune", &["--kernel", "all", "--grid", "small"]));
+        steps.push(Step::new("tune-gemv_q", "vulkan-llm-tune", &["--kernel", "gemv_q", "--grid", "full"]));
+    }
+    if let Some((_, _, path)) = models.first() {
+        // Every pipeline the model uses, under the validation layers, on a short batched run.
+        let p = path.display().to_string();
+        let a = ["--model", p.as_str(), "--npl", "4", "--npp", "32", "--ntg", "8", "--verify"];
+        steps.push(Step { env: vec![("VULKAN_LLM_VALIDATION", "1")], ..Step::new("validation", "vulkan-llm-batched", &a) });
+    }
+    if let Some(par) = &manifest.parity {
+        for (key, spec, path) in &models {
+            let stem = spec.file.trim_end_matches(".gguf");
+            let out = root.join("parity/out").join(stem);
+            if !out.is_dir() {
+                println!("parity {key}: no llama.cpp outputs in {}", out.display());
+                continue;
+            }
+            for mode in &par.modes {
+                for (pi, prompt) in par.prompts.iter().enumerate() {
+                    let i = pi + 1;
+                    let mut a: Vec<String> = vec!["--model".into(), path.display().to_string()];
+                    a.extend(prompt.iter().cloned());
+                    a.push("--llama".into());
+                    a.push(out.join(format!("p{i}.cuda.json")).display().to_string());
+                    a.push("--floor".into());
+                    a.push(out.join(format!("p{i}.cpu_tf.json")).display().to_string());
+                    a.extend(mode.iter().cloned());
+                    let label = if mode.iter().any(|m| m == "--no-coopmat") { "exact" } else { "default" };
+                    steps.push(Step { name: format!("parity-{key}-{label}-p{i}"), bin: "vulkan-llm-parity", args: a, env: Vec::new() });
+                }
+            }
+        }
+    }
+
+    let mut report = Vec::new();
+    let mut all_ok = true;
+    for (n, step) in steps.iter().enumerate() {
+        let log = dir.join(format!("{:02}-{}.log", n + 1, step.name));
+        let bin = sibling_exe(step.bin)?;
+        print!("[{:>2}/{}] {:<40} ", n + 1, steps.len(), step.name);
+        std::io::stdout().flush()?;
+        let t = Instant::now();
+        let file = std::fs::File::create(&log)?;
+        let status = Command::new(&bin)
+            .args(&step.args)
+            .envs(step.env.iter().copied())
+            .current_dir(&root)
+            .stdout(file.try_clone()?)
+            .stderr(file)
+            .status()
+            .with_context(|| format!("start {}", bin.display()))?;
+        let secs = t.elapsed().as_secs_f64();
+        let ok = status.success();
+        all_ok &= ok;
+        println!("{} ({secs:.0} s)", if ok { "ok" } else { "FAIL" });
+        if !ok {
+            // The end of the log is usually the error.
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            for l in &lines[lines.len().saturating_sub(8)..] {
+                println!("      | {l}");
+            }
+        }
+        report.push(json!({"step": step.name, "ok": ok, "seconds": secs, "log": log}));
+    }
+    println!(
+        "bring-up: {}. Files to commit: profiles/device/{slug}.json, profiles/autotune/{slug}.json{}",
+        if all_ok { "all steps passed" } else { "SOME STEPS FAILED" },
+        if manifest.bands.contains_key(&dev.slug) { "" } else { ", repro/manifest.json (new band)" },
+        slug = dev.slug
+    );
+    Ok((json!({"dir": dir, "steps": report, "ok": all_ok}), all_ok))
 }
 
 fn sibling_exe(name: &str) -> Result<PathBuf> {

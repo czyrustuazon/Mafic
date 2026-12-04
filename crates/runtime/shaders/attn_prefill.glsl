@@ -17,7 +17,9 @@ layout(local_size_x = 128) in;
 const uint D = 128;
 const uint D4 = D / 4u;
 const uint BQ = 16;
-const uint BKV = 32;
+// KV positions per tile (spec constant 0): 32, or 16 where the ~43 KiB of shared memory at
+// 32 does not fit (32 KiB on the Radeon 680M).
+layout(constant_id = 0) const uint BKV = 32;
 
 layout(set = 0, binding = 0) readonly buffer Q { vec4 q4[]; };
 layout(set = 0, binding = 1) readonly buffer K { KV_T4 k4[]; };

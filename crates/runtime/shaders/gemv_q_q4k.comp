@@ -85,10 +85,12 @@ void scale_min(uvec3 s, uint j, out float sc, out float mn) {
     }
 }
 
-// x is staged through shared memory in chunks of XCHUNK values (8 blocks) per column: the
-// workgroup loads each x value once from L2, applying the input transform (norm weight /
-// SwiGLU) once, and every row in the workgroup reads it from shared memory.
-const uint XCHUNK = 2048;
+// x is staged through shared memory in chunks of XCHUNK values (XCHUNK / 256 blocks) per
+// column: the workgroup loads each x value once from L2, applying the input transform
+// (norm weight / SwiGLU) once, and every row in the workgroup reads it from shared memory.
+// Spec constant 3, a multiple of 256: 2048 by default; 1024 where NCOL × 8 KiB would not fit
+// the device's shared memory (32 KiB on the Radeon 680M).
+layout(constant_id = 3) const uint XCHUNK = 2048;
 shared vec4 xs[NCOL * (XCHUNK / 4u)];
 shared float red[NCOL * 32];
 
@@ -100,8 +102,9 @@ void main() {
     const uint nb = k / 256u;
     // Items per chunk: 32 for full chunks, fewer for a short last chunk. tpr must divide
     // both so the lane → row assignment is the same in every chunk.
-    const uint full_items = min(nb, 8u) * 4u;
-    const uint last_items = ((nb - 1u) % 8u + 1u) * 4u;
+    const uint XB = XCHUNK / 256u; // blocks per chunk
+    const uint full_items = min(nb, XB) * 4u;
+    const uint last_items = ((nb - 1u) % XB + 1u) * 4u;
     const uint tpr = min(32u, min(lowbit(full_items), lowbit(last_items)));
     const uint rsg = 32u / tpr; // rows side by side per subgroup
     const uint lane = gl_SubgroupInvocationID;

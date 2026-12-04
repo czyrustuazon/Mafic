@@ -63,6 +63,7 @@ impl<'a> HostBuffer<'a> {
 
     fn with_kind(ctx: &'a DeviceContext, size: u64, kind: HostKind) -> Result<Self> {
         ensure!(size > 0, "zero-sized buffer");
+        check_alloc_size(ctx, size)?;
         let device = &ctx.device;
         // Pinned (streamed-weight) buffers are read by the copy engine and the compute queue.
         let share = sharing(ctx, kind == HostKind::Pinned);
@@ -225,6 +226,7 @@ impl<'a> DeviceBuffer<'a> {
     fn create(ctx: &'a DeviceContext, size: u64, class: MemClass, concurrent: bool) -> Result<Self> {
         let share = sharing(ctx, concurrent);
         ensure!(size > 0, "zero-sized buffer");
+        check_alloc_size(ctx, size)?;
         let device = &ctx.device;
         let buffer = unsafe {
             device.create_buffer(
@@ -373,6 +375,7 @@ impl<'a> ComputeKernel<'a> {
         if let Some(size) = desc.required_subgroup_size {
             check_required_subgroup_size(ctx, size, desc.workgroup_size_x)?;
         }
+        check_portability(ctx, desc)?;
 
         let module = unsafe {
             device.create_shader_module(
@@ -529,6 +532,49 @@ impl Drop for ComputeKernel<'_> {
             device.destroy_shader_module(self.module, None);
         }
     }
+}
+
+/// One allocation must fit `maxMemoryAllocationSize` / `maxBufferSize` (2 GiB on the
+/// Radeon 680M); beyond it drivers fail the allocation or, worse, succeed with a truncated
+/// range.
+fn check_alloc_size(ctx: &DeviceContext, size: u64) -> Result<()> {
+    let max = ctx.max_memory_allocation_size();
+    ensure!(
+        size <= max,
+        "buffer of {} exceeds this device's largest allocation ({}); the tensor or scratch buffer needs splitting",
+        crate::memory::fmt_bytes(size),
+        crate::memory::fmt_bytes(max)
+    );
+    Ok(())
+}
+
+/// Bytes of shared (workgroup) memory `shader` needs with specialization constants `spec`.
+pub fn shared_memory_bytes(shader: &crate::spv::EmbeddedShader, spec: &[(u32, u32)]) -> Result<u64> {
+    crate::spv_reflect::reflect(shader.words)?
+        .workgroup_bytes(spec)
+        .with_context(|| format!("reflect {}", shader.name))
+}
+
+/// Checks that hold on the development GPU but not necessarily elsewhere (M16): the
+/// shader's shared memory with these spec constants fits the device, and a shader using
+/// subgroup operations pins its subgroup size (AMD defaults to wave64).
+pub(crate) fn check_portability(ctx: &DeviceContext, desc: &KernelDesc) -> Result<()> {
+    let r = crate::spv_reflect::reflect(desc.shader.words).with_context(|| format!("reflect {}", desc.shader.name))?;
+    let spec_text = || desc.spec_constants.iter().map(|(i, v)| format!("{i}={v}")).collect::<Vec<_>>().join(" ");
+    let bytes = r.workgroup_bytes(desc.spec_constants).with_context(|| format!("reflect {}", desc.shader.name))?;
+    let limit = ctx.max_shared_memory();
+    ensure!(
+        bytes <= u64::from(limit),
+        "{} [{}] needs {bytes} bytes of shared memory; this device allows {limit}",
+        desc.shader.name,
+        spec_text()
+    );
+    ensure!(
+        !r.uses_subgroups || desc.required_subgroup_size.is_some(),
+        "{} uses subgroup operations but doesn't pin requiredSubgroupSize (AMD defaults to wave64)",
+        desc.shader.name
+    );
+    Ok(())
 }
 
 pub(crate) fn check_required_subgroup_size(ctx: &DeviceContext, size: u32, wg_x: u32) -> Result<()> {

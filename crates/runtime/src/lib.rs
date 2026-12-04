@@ -9,15 +9,16 @@ mod dossier;
 mod harness;
 pub mod memory;
 mod reduce;
+mod spv_reflect;
 pub mod spv;
 
 pub use debug::{validation_issue_count, validation_requested, VALIDATION_ENV};
 pub use exec::{AsRange, BufferRange, CopyQueue, DescriptorArena, Pipeline, Recorder, Timeline};
-pub use device::{DeviceContext, PhysicalDeviceSummary, TransferQueue};
+pub use device::{DeviceContext, PhysicalDeviceSummary, TransferQueue, MAX_ALLOC_ENV, MAX_SHARED_ENV};
 pub use memory::{fmt_bytes, parse_size, HeapStatus, MemClass, MemoryTracker, VRAM_BUDGET_ENV};
 pub use dossier::{DeviceDossier, DOSSIER_SCHEMA_VERSION};
 pub use bandwidth::{run_copy_bandwidth, BandwidthReport, CopyResult, Direction};
-pub use compute::{ComputeKernel, DeviceBuffer, GpuBuffer, HostBuffer, KernelDesc, Submitter};
+pub use compute::{shared_memory_bytes, ComputeKernel, DeviceBuffer, GpuBuffer, HostBuffer, KernelDesc, Submitter};
 pub use harness::{run_vector_add_smoke, SmokeResult};
 pub use reduce::{run_subgroup_reduce, ReduceResult, SUBGROUP_SIZE};
 pub use spv::{shader, EmbeddedShader};

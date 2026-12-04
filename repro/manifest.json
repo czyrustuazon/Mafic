@@ -6,13 +6,15 @@
       "file": "Qwen3-8B-Q4_K_M.gguf",
       "bytes": 5027783488,
       "sha256": "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785",
-      "url": "https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/7c41481f57cb95916b40956ab2f0b139b296d974/Qwen3-8B-Q4_K_M.gguf"
+      "url": "https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/7c41481f57cb95916b40956ab2f0b139b296d974/Qwen3-8B-Q4_K_M.gguf",
+      "min_vram_gib": 6.5
     },
     "qwen3-coder-30b-a3b": {
       "file": "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf",
       "bytes": 18556689568,
       "sha256": "fadc3e5f8d42bf7e894a785b05082e47daee4df26680389817e2093056f088ad",
-      "url": "https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF/resolve/b17cb02dd882d5b6ab62fc777ad2995f19668350/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"
+      "url": "https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF/resolve/b17cb02dd882d5b6ab62fc777ad2995f19668350/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf",
+      "min_vram_gib": 19.0
     }
   },
   "suites": [
@@ -30,7 +32,8 @@
       "bench": [
         "--npl",
         "1,8,16,32"
-      ]
+      ],
+      "min_vram_gib": 6.5
     },
     {
       "name": "30b-16g",
@@ -50,9 +53,21 @@
         "16G",
         "--npl",
         "1,8,16,32,64"
-      ]
+      ],
+      "min_vram_gib": 16.0
     }
   ],
+  "parity": {
+    "prompts": [
+      ["--prompt", "The capital of France is"],
+      ["--chat", "--prompt", "Write a Python function that checks whether a number is prime."],
+      ["--prompt-file", "parity/prompt3.txt"]
+    ],
+    "modes": [
+      ["--cpu"],
+      ["--no-coopmat", "--cpu"]
+    ]
+  },
   "bands": {
     "nvidia-geforce-rtx-4090-2684": {
       "device": "NVIDIA GeForce RTX 4090",

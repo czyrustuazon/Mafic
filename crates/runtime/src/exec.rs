@@ -54,6 +54,7 @@ impl<'a> Pipeline<'a> {
         if let Some(size) = desc.required_subgroup_size {
             crate::compute::check_required_subgroup_size(ctx, size, desc.workgroup_size_x)?;
         }
+        crate::compute::check_portability(ctx, desc)?;
         let module = unsafe {
             device.create_shader_module(
                 &vk::ShaderModuleCreateInfo::default().code(desc.shader.words),

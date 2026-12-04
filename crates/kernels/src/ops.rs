@@ -6,8 +6,8 @@
 
 use anyhow::{ensure, Context, Result};
 use vulkan_llm_runtime::{
-    shader, BufferRange, DescriptorArena, DeviceContext, KernelDesc, Pipeline, Recorder,
-    SUBGROUP_SIZE,
+    shader, shared_memory_bytes, BufferRange, DescriptorArena, DeviceContext, KernelDesc, Pipeline,
+    Recorder, SUBGROUP_SIZE,
 };
 
 use std::collections::HashMap;
@@ -42,6 +42,36 @@ fn pipeline<'a>(
     )
 }
 
+/// The first of `candidates` for spec constant `id` (on top of `base`) whose shared memory
+/// fits the device (M16: 48 KiB on the 4090, 32 KiB on the Radeon 680M). Candidates are
+/// ordered fastest first; the 4090 always gets the first.
+fn fit_spec(ctx: &DeviceContext, name: &str, base: &[(u32, u32)], id: u32, candidates: &[u32]) -> Result<Vec<(u32, u32)>> {
+    let sh = shader(name).with_context(|| format!("{name} not embedded"))?;
+    let limit = u64::from(ctx.max_shared_memory());
+    for &c in candidates {
+        let mut spec = base.to_vec();
+        spec.push((id, c));
+        let bytes = shared_memory_bytes(sh, &spec)?;
+        if bytes <= limit {
+            if c != candidates[0] {
+                log::info!("{name}: spec {id}={c} ({bytes} bytes of shared memory) to fit this device's {limit}");
+            }
+            return Ok(spec);
+        }
+    }
+    anyhow::bail!("{name}: no configuration fits {limit} bytes of shared memory")
+}
+
+/// x staging chunk of `gemv_q*` (spec constant 3), largest first.
+const GEMV_XCHUNKS: [u32; 4] = [2048, 1024, 512, 256];
+/// KV tile of `attn_prefill*` (spec constant 0), largest first.
+const ATTN_PREFILL_BKV: [u32; 2] = [32, 16];
+
+fn attn_prefill_pipeline<'a>(ctx: &'a DeviceContext, name: &str) -> Result<Pipeline<'a>> {
+    let spec = fit_spec(ctx, name, &[], 0, &ATTN_PREFILL_BKV)?;
+    pipeline(ctx, name, 6, 16, &spec, false, 128)
+}
+
 /// Elementwise kernels: 256 threads, grid-strided, capped grid.
 const EW_WG: u32 = 256;
 const EW_MAX_GROUPS: u32 = 4096;
@@ -74,7 +104,8 @@ pub const GEMV_PUSH_BYTES: u32 = 40;
 /// M13 multi-column GEMV: columns per workgroup when a GEMV runs over several columns (dense
 /// batched decode) or over expert-grouped slots ([`Ops::gemv_grouped`]). Each weight block is
 /// read once for up to this many columns. x is staged per column (8 KiB each), so 4 is the
-/// most that fits the 48 KiB shared-memory limit with room to spare.
+/// most that fits the 48 KiB shared-memory limit with room to spare. Devices with 32 KiB
+/// (the Radeon 680M) stage 1024-value chunks instead ([`GEMV_XCHUNKS`], `fit_spec`).
 ///
 /// It only pays when the weights don't stay in L2 across columns. 30B decode at B=8
 /// (4090): the LM head (255 MB) drops 2.34 → 1.05 ms, but the dense attention projections
@@ -205,7 +236,10 @@ impl<'a> Ops<'a> {
         let g = |q: QType, c: GemvConfig| -> Result<(QType, GemvConfig, Pipeline<'a>, Pipeline<'a>)> {
             ensure!(c.wg_size % SUBGROUP_SIZE == 0 && c.rows > 0, "bad GEMV config {c:?}");
             let name = format!("gemv_q_{}", q.label());
-            let p = |ncol: u32| pipeline(ctx, &name, GEMV_BUFFERS, GEMV_PUSH_BYTES, &[(0, c.wg_size), (1, c.rows), (2, ncol)], true, c.wg_size);
+            let p = |ncol: u32| -> Result<Pipeline<'a>> {
+                let spec = fit_spec(ctx, &name, &[(0, c.wg_size), (1, c.rows), (2, ncol)], 3, &GEMV_XCHUNKS)?;
+                pipeline(ctx, &name, GEMV_BUFFERS, GEMV_PUSH_BYTES, &spec, true, c.wg_size)
+            };
             Ok((q, c, p(1)?, p(GEMV_NCOL)?))
         };
         let mut gemv = vec![
@@ -253,7 +287,7 @@ impl<'a> Ops<'a> {
             attention: row("attention", 7, 20)?,
             attn_split: pipeline(ctx, "attn_split", 6, 16, &[], true, 128)?,
             attn_merge: pipeline(ctx, "attn_merge", 2, 4, &[], false, 128)?,
-            attn_prefill: pipeline(ctx, "attn_prefill", 6, 16, &[], false, 128)?,
+            attn_prefill: attn_prefill_pipeline(ctx, "attn_prefill")?,
             moe_route: row("moe_route", 3, 12)?,
             swiglu: ew("swiglu", 3, 4)?,
             add: ew("add", 2, 4)?,
@@ -808,7 +842,7 @@ impl<'a> Ops<'a> {
         ensure!(ctx.storage_f16, "f16 KV cache needs storageBuffer16BitAccess + shaderFloat16");
         self.attention = pipeline(ctx, "attention_f16", 7, 20, &[(0, ROW_WG)], true, ROW_WG)?;
         self.attn_split = pipeline(ctx, "attn_split_f16", 6, 16, &[], true, 128)?;
-        self.attn_prefill = pipeline(ctx, "attn_prefill_f16", 6, 16, &[], false, 128)?;
+        self.attn_prefill = attn_prefill_pipeline(ctx, "attn_prefill_f16")?;
         self.kv_store = pipeline(ctx, "kv_store_f16", 6, 4, &[(0, EW_WG)], false, EW_WG)?;
         self.qk_norm_rope = pipeline(ctx, "qk_norm_rope_f16", 10, 16, &[], true, 64)?;
         self.kv_f16 = true;

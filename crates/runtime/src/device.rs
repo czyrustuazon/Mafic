@@ -341,16 +341,35 @@ impl DeviceContext {
         )
     }
 
-    /// `maxMemoryAllocationSize` (Vulkan 1.1): the biggest single allocation. 2 GiB on the
-    /// 680M, so large tensors must be split.
+    /// The biggest single buffer: min(`maxMemoryAllocationSize`, `maxBufferSize`). 2 GiB on
+    /// the 680M, so large tensors must be split. [`MAX_ALLOC_ENV`] lowers it to emulate a
+    /// smaller device.
     pub fn max_memory_allocation_size(&self) -> u64 {
         let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
-        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11);
+        let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11).push_next(&mut p13);
         unsafe {
             self.instance
                 .get_physical_device_properties2(self.physical_device, &mut p2)
         };
-        p11.max_memory_allocation_size
+        let mut max = p11.max_memory_allocation_size;
+        if p13.max_buffer_size > 0 {
+            max = max.min(p13.max_buffer_size);
+        }
+        match env_size(MAX_ALLOC_ENV) {
+            Some(v) => max.min(v),
+            None => max,
+        }
+    }
+
+    /// `maxComputeSharedMemorySize` (48 KiB on the 4090, 64 KiB on RDNA3, 32 KiB on the
+    /// 680M). [`MAX_SHARED_ENV`] lowers it to emulate a smaller device.
+    pub fn max_shared_memory(&self) -> u32 {
+        let dev = self.properties.limits.max_compute_shared_memory_size;
+        match env_size(MAX_SHARED_ENV) {
+            Some(v) => dev.min(u32::try_from(v).unwrap_or(u32::MAX)),
+            None => dev,
+        }
     }
 
     /// Filename stem shared by `profiles/device/` and `profiles/autotune/`.
@@ -378,6 +397,23 @@ impl Drop for DeviceContext {
 struct PDScore {
     handle: vk::PhysicalDevice,
     queue_families: Vec<vk::QueueFamilyProperties>,
+}
+
+/// Caps [`DeviceContext::max_memory_allocation_size`] (e.g. `2G` emulates the 680M).
+pub const MAX_ALLOC_ENV: &str = "VULKAN_LLM_MAX_ALLOC";
+/// Caps [`DeviceContext::max_shared_memory`] (e.g. `32K` emulates the 680M).
+pub const MAX_SHARED_ENV: &str = "VULKAN_LLM_MAX_SHARED";
+
+/// A size from an environment variable (`parse_size` syntax); unset or unparsable is None.
+fn env_size(var: &str) -> Option<u64> {
+    let v = std::env::var(var).ok()?;
+    match parse_size(&v) {
+        Ok(n) => Some(n),
+        Err(e) => {
+            log::warn!("ignoring {var}={v:?}: {e}");
+            None
+        }
+    }
 }
 
 const VENDOR_AMD: u32 = 0x1002;

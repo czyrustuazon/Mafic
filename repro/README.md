@@ -115,6 +115,10 @@ comparison at the same peak VRAM.
   target/release/vulkan-llm-tune --kernel gemv_q --grid full
   ```
 
+- **New GPU, first time.** `--bringup` runs the full device bring-up before the suites:
+  smoke, dossier, autotune, a validation-layer pass, and parity against llama.cpp. It
+  records a band if the device has none. See
+  [docs/testing-amd.md](../docs/testing-amd.md#day-1-one-command-m16).
 - **Different GPU.** There's no band yet. The numbers are still printed and the correctness
   check still applies. To record a band for your device:
   `vulkan-llm-repro --models DIR --record --host "<CPU, PCIe link, OS>"`. This writes the

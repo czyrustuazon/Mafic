@@ -51,7 +51,9 @@ layout(push_constant) uniform Push {
 
 // x staged through shared memory in chunks of XCHUNK values per column: each x value is
 // loaded (and transformed) once per workgroup instead of once per subgroup.
-const uint XCHUNK = 2048;
+// Spec constant 3, a multiple of 256: 2048 by default; 1024 where NCOL × 8 KiB would not fit
+// the device's shared memory (32 KiB on the Radeon 680M).
+layout(constant_id = 3) const uint XCHUNK = 2048;
 shared float xs[NCOL * XCHUNK];
 shared float red[NCOL * 32];
 

@@ -39,7 +39,44 @@ cargo run -p vulkan-llm-runtime --bin vulkan-llm-smoke
 
 ---
 
-## AMD bring-up checklist (M16, or early smoke)
+## Day 1: one command (M16)
+
+```sh
+repro/run.sh  --bringup --models <dir with the GGUFs>     # Linux
+repro\run.ps1 --bringup --models <dir with the GGUFs>     # Windows
+```
+
+This runs `cargo build` and `cargo test` (the op tests compare every kernel with the CPU
+on the selected GPU), then `vulkan-llm-repro --bringup`. Steps run in order, and a failure
+doesn't stop the rest. Each step logs to `repro/out/bringup-<slug>-<date>/NN-<step>.log`:
+
+1. `smoke` and `subgroup-reduce` under the validation layers; `dossier` writes
+   `profiles/device/<slug>.json`.
+2. `tune`: `vulkan-llm-tune --kernel all --grid small`, then `--kernel gemv_q --grid full`.
+   This writes `profiles/autotune/<slug>.json`. `--skip-tune` skips it.
+3. `validation`: a short batched verify of the smallest model that fits, under the validation
+   layers. It covers every pipeline the model uses.
+4. `parity-*`: each model that fits, checked against the committed llama.cpp outputs
+   (`parity/out/`), on the tensor-core path and the exact path (`--no-coopmat`).
+5. The repro suites that fit the device's VRAM. A device without a band in
+   `repro/manifest.json` records one.
+
+At the end it lists the files to commit. With both GPUs installed, select AMD first:
+`VULKAN_LLM_PREFER_VENDOR=amd`.
+
+**Already handled for small devices.** Every pipeline's shared memory is computed from
+its SPIR-V with its actual spec constants, and pipeline creation fails with a clear message
+over the device limit. A pipeline whose shader uses subgroup operations must pin
+`requiredSubgroupSize`. Kernels that would not fit pick a smaller configuration: the
+multi-column GEMV stages x in 1024-value chunks, and prefill attention uses 16-position KV
+tiles. On the 680M (32 KiB) both apply; RDNA3 (64 KiB) uses the 4090 configs. Buffers
+larger than `maxMemoryAllocationSize`/`maxBufferSize` fail at allocation with the size.
+
+**Emulating a smaller device on the 4090:** `VULKAN_LLM_MAX_SHARED=32K` and
+`VULKAN_LLM_MAX_ALLOC=2G` lower the limits the runtime sees. With both set, `cargo test`
+and 8B parity (tensor-core and exact paths) pass, as of 2026-12-04.
+
+## AMD bring-up checklist (by hand)
 
 1. **Driver:** Recent AMD **Adrenalin / Pro** driver with Vulkan 1.3+.
 2. **Smoke:** `samples_ok: true`; `subgroup_size` logged (the default may read **64** on AMD, which is expected).

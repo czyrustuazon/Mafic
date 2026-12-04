@@ -1,7 +1,7 @@
 # Handoff — next session
 
 **Date scaffolded:** 2026-11-20  
-**Milestone status (2026-11-28):** **M0–M9 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** **M9 parity vs llama.cpp passes on both models.** Speed work done (decode 0.85× llama.cpp Vulkan). **M10 VRAM budget, M11 residency and M12 copy/compute overlap done** (30B under a 16 GB cap: prefill 2984 tok/s). Multi-sequence batched decode done. **M13 per-expert residency done (2026-11-29):** at 16 GB, B=32 decode 512 tok/s (1.45× llama.cpp CUDA's best batched decode at the cap), B=1 142 (CUDA 109), prefill 2650–3028. **llama.cpp sweep + f16 KV / 2048-token chunks done:** at a matched 16 GB peak we beat the best fitting llama.cpp CUDA config in every row (decode 1.11–3.5×, best over B 2.9×; prefill 1.46–9.8×, ≥ 1.5× except B=64). **Async swaps + multi-column LM head done (uncommitted):** prefill at B ≥ 8 settles the expert pools during decode (B=8 3785 → 4479 tok/s, B=64 1.47× CUDA); 16 GB decode 151/291/339/515/788 at B=1–64. **M13 closed (2026-11-29)** after the prefill GEMM rewrite. Against the best fitting llama.cpp CUDA config per row (any ubatch, up to 4096), prefill is 15.0 / 3.14 / 3.02 / 2.01 / 1.66× and decode 1.51 / 1.31 / 1.23 / 5.3 / 5.1× at B=1/8/16/32/64. Best decode over all B is 1215 vs 282 (4.3×). **M14 serve done (2026-12-03):** `vulkan-llm-serve`, an OpenAI-compatible server with streaming and continuous batching. **M15 repro bundle done (2026-12-03):** `repro/run.sh` / `repro/run.ps1`. It checks model hashes, verifies batched correctness and compares throughput with the recorded 4090 bands. The 30B at 16 GiB reproduces M13 within −5% to +2%.
+**Milestone status (2026-11-28):** **M0–M9 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** **M9 parity vs llama.cpp passes on both models.** Speed work done (decode 0.85× llama.cpp Vulkan). **M10 VRAM budget, M11 residency and M12 copy/compute overlap done** (30B under a 16 GB cap: prefill 2984 tok/s). Multi-sequence batched decode done. **M13 per-expert residency done (2026-11-29):** at 16 GB, B=32 decode 512 tok/s (1.45× llama.cpp CUDA's best batched decode at the cap), B=1 142 (CUDA 109), prefill 2650–3028. **llama.cpp sweep + f16 KV / 2048-token chunks done:** at a matched 16 GB peak we beat the best fitting llama.cpp CUDA config in every row (decode 1.11–3.5×, best over B 2.9×; prefill 1.46–9.8×, ≥ 1.5× except B=64). **Async swaps + multi-column LM head done (uncommitted):** prefill at B ≥ 8 settles the expert pools during decode (B=8 3785 → 4479 tok/s, B=64 1.47× CUDA); 16 GB decode 151/291/339/515/788 at B=1–64. **M13 closed (2026-11-29)** after the prefill GEMM rewrite. Against the best fitting llama.cpp CUDA config per row (any ubatch, up to 4096), prefill is 15.0 / 3.14 / 3.02 / 2.01 / 1.66× and decode 1.51 / 1.31 / 1.23 / 5.3 / 5.1× at B=1/8/16/32/64. Best decode over all B is 1215 vs 282 (4.3×). **M14 serve done (2026-12-03):** `vulkan-llm-serve`, an OpenAI-compatible server with streaming and continuous batching. **M15 repro bundle done (2026-12-03):** `repro/run.sh` / `repro/run.ps1`. It checks model hashes, verifies batched correctness and compares throughput with the recorded 4090 bands. The 30B at 16 GiB reproduces M13 within −5% to +2%. **M16 prep done (2026-12-04), no AMD hardware run yet:** `repro/run.sh --bringup` runs the whole day-1 checklist, and the 32 KiB shared-memory / 2 GiB allocation limits of the 680M are handled (see "M16 prep" below).
 
 ## ▶ Resume here (2026-11-29, after M13 per-expert residency; jump to "M13 per-expert residency" below)
 
@@ -16,6 +16,7 @@ target/release/vulkan-llm-roofline                               # M5 peaks + % 
 target/release/vulkan-llm-tune --kernel gemv_q                   # M6a quantized GEMV tuning
 target/release/vulkan-llm-serve --model <GGUF> [--port 8080] [--parallel 4] [--ctx 4096] [--vram-budget 16G]   # M14 OpenAI server
 repro/run.ps1 --models <dir> [--suite 8b|30b-16g] [--runs 3] [--skip-tests]   # M15 repro (run.sh on Linux)
+repro/run.ps1 --bringup --models <dir> [--skip-tune]                           # M16 new-device bring-up
 cargo test --release --workspace                                 # all CPU-reference tests
 ```
 
@@ -141,7 +142,7 @@ cargo test --release --workspace                                 # all CPU-refer
    - The ≥ 1.5× prefill target and the ≥ 1.3× best-decode target are met in every row.
    - Correctness: batched verify B=8 8/8, B=32 29/32, B=64 58/64, the same near-tie flips as before the GEMM change. B ≥ 32 decode now runs the tensor-core GEMM path.
    - A single 546-token prompt at the cap (18 cold): **4060 tok/s** (was 3298 at 491 tokens). An 841-token prompt: 5027.
-2. ~~M14 serve~~ ✓ (see "M14 `serve`" below). ~~M15 repro bundle~~ ✓ (see "M15 repro bundle" below). Next per PLAN: **M16 AMD day 1**. Still owed for the Phase 4 exit gate: an actual Linux run of `repro/run.sh`, and an external reader. Serve follow-ups are listed in the M14 block. The biggest one for the wedge is a shared KV pool, so that unused context doesn't push experts to host memory under the cap. The remaining gap at full VRAM is batched decode at B=8–16 vs llama.cpp CUDA (needs a GEMV that unpacks weights once for several columns, item 3).
+2. ~~M14 serve~~ ✓ (see "M14 `serve`" below). ~~M15 repro bundle~~ ✓ (see "M15 repro bundle" below). **M16 AMD day 1**: prep is done (see "M16 prep" below). What remains needs AMD hardware: run `repro/run.ps1 --bringup` on the 680M, then on a W7800/W7900, and commit the profiles and bands it writes. Still owed for the Phase 4 exit gate: an actual Linux run of `repro/run.sh`, and an external reader. Serve follow-ups are listed in the M14 block. The biggest one for the wedge is a shared KV pool, so that unused context doesn't push experts to host memory under the cap. The remaining gap at full VRAM is batched decode at B=8–16 vs llama.cpp CUDA (needs a GEMV that unpacks weights once for several columns, item 3).
 3. Batched-decode GEMV that unpacks weights once for several columns (probably int8 x + integer dot products, opt-in so the exact path stays). This is the remaining full-VRAM decode gap vs llama.cpp CUDA (B=8 332 vs 885).
 
 **Prefill GEMM (done 2026-11-29).** `gemm_qcm.glsl` rewritten. New `vulkan-llm-gemmq` times the prefill GEMM shapes of both models (dense and MoE-grouped, m = 512, checked against the scalar FP32 GEMM).
@@ -203,6 +204,24 @@ cargo test --release --workspace                                 # all CPU-refer
 - **Checked.** On Windows: the record run, a judge run through `run.ps1` (build + tests + both suites; 8b passed, while 30b failed at the old ±10%: B=1 and B=32 were at 0.88–0.90×), and a 30b-only re-run (0.91–0.95×, passed). Both pass at ±15%. Linux: `cargo check --workspace --all-targets --target x86_64-unknown-linux-gnu` is clean, but **not run on Linux yet** (no distro on this box). **Owed:** run it on the mini PC under Linux, or in WSL with a GPU, and have someone else follow repro/README.
 - **Session drift (unexplained).** Two later sessions on the same day ran the 30B suite at 0.88–0.95× of the recorded band in every row, prefill included, while runs within a session agree to ±2%. The 8B suite ran at 0.98–0.99×. The tolerance is therefore ±15%, not ±10%. The cause is not found: candidates are GPU clocks or power state, or desktop and background GPU load (Firefox, Cursor, the Blossom llama-server process). Worth a look with `nvidia-smi -q -d PERFORMANCE,CLOCK` logged during a run. At 0.91× the B=64 prefill ratio vs llama.cpp would be ~1.5×, right at the M13 target.
 - PowerShell 5.1 gotcha: `$ErrorActionPreference = "Stop"` plus output redirection turns cargo's stderr into terminating errors, so run.ps1 checks `$LASTEXITCODE` instead.
+
+**M16 prep (2026-12-04, from the 4090; no AMD run yet).** Details: [testing-amd.md § Day 1](testing-amd.md#day-1-one-command-m16).
+- **Found by audit.** Two pipelines exceeded the 680M's 32 KiB shared memory. They fit the 4090 (48 KiB) and RDNA3 (64 KiB):
+  - `attn_prefill`: 43.5 KiB.
+  - The multi-column GEMV (NCOL 4): 32.5 KiB, used for the LM head.
+  - Both would have failed pipeline creation on the 680M. Weights were already checked against the 2 GiB allocation cap; scratch and KV buffers were not, but they are far below it.
+- **Guards** (`runtime::spv_reflect`, `compute::check_portability`, run on every `Pipeline` / `ComputeKernel`):
+  - Shared-memory bytes are reflected from the SPIR-V with the pipeline's spec constants, including `OpSpecConstantOp` array lengths. Over the device limit is an error naming the shader.
+  - A shader that uses subgroup ops without pinning `requiredSubgroupSize` is an error (AMD defaults to wave64). Every current pipeline passed the audit.
+  - Buffers above min(`maxMemoryAllocationSize`, `maxBufferSize`) fail at allocation with the size.
+  - The reflected sizes match hand counts in tests (gemm_qcm 31,360 B, which NVIDIA's pipeline stats report as 31 KB).
+- **Fallbacks.** `XCHUNK` (gemv_q spec 3: 2048 → 1024; the Q4_K kernel's 8-blocks-per-chunk constant now derives from it) and `BKV` (attn_prefill spec 0: 32 → 16). `ops::fit_spec` picks the largest that fits and logs the step-down. On the 4090 the spec values are the old constants, so behavior is unchanged. gemv_q was re-tuned, since the SPIR-V hash changed (18 rows had gone stale).
+- **Emulation.** `VULKAN_LLM_MAX_SHARED=32K VULKAN_LLM_MAX_ALLOC=2G`: `cargo test` is green, 8B parity passes 3/3 on the tensor-core path and 3/3 on the exact path (GPU vs CPU ≤ 2e-4), and the 680M fallbacks are logged.
+- **Bring-up** (`vulkan-llm-repro --bringup`): 16/16 steps pass on the 4090, including 6 × 8B and 6 × 30B parity. Repro after the changes: 8b 0.97–1.01×, 30b-16g 0.94–1.06× of the band.
+- **Unknowns for real AMD.**
+  - Is the 680M's advertised coopmat fast or emulated? Compare `--no-coopmat` prefill.
+  - RDNA2 iGPU UMA behavior of the VRAM budget (device-local heap 7.75 GiB).
+  - Whether the `CONCURRENT` slot buffers and the transfer queue behave the same.
 
 **Speed work (2026-11-28).** Decode: 30B 128 → **219 tok/s** (llama.cpp CUDA 252), 8B 90 → 142. Prefill (warm, 498 tokens): 30B 378 → 3329, 8B 256 → 2318. Details are in the RESULTS "Decode speed pass", "Prefill GEMM" and "Prefill attention + tensor cores" rows.
 1. ✓ Host overhead 2.3 → 0.15 ms/token: `Session::decode_greedy` records once and resubmits (positions are read from buffers), with GPU argmax and HOST_CACHED readback.
@@ -372,7 +391,7 @@ DONE         → M4 GEMM/GEMV (4090; 680M re-run pending)
 DONE         → M4a tune CLI, M4b loader, M5 roofline, M6 ops, M6a, M7 executor, M8 GGUF + tokenizer (4090)
 DONE         → M9–M13 (parity, VRAM budget, residency, overlap, wedge closed 2026-11-29)
 DONE         → M14 serve (2026-12-03), M15 repro bundle (2026-12-03; Linux run owed)
-YOU ARE HERE → M16 AMD day 1
+YOU ARE HERE → M16 AMD day 1 (prep done; needs a run on AMD hardware)
 Critical     → M10–M12 residency → M13 VRAM wedge
 ```
 

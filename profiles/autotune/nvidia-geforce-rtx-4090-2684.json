@@ -924,23 +924,23 @@
       "tensor": "30b router",
       "params": {
         "rows": 1,
-        "wg_size": 512
+        "wg_size": 1024
       },
-      "median_ns": 7328.0,
+      "median_ns": 11360.0,
       "default_params": {
         "rows": 2,
         "wg_size": 128
       },
-      "default_median_ns": 19296.0,
-      "speedup_vs_default": 2.6331877729257642,
+      "default_median_ns": 28224.0,
+      "speedup_vs_default": 2.484507042253521,
       "configs_tried": 42,
       "configs_failed": 0,
       "grid": "full",
       "warmup": 10,
       "runs": 100,
-      "spv_hash": "b9610c752c0d70efd02af4f6c64db92a9891488c475df08aa6b3c107ceb28086",
+      "spv_hash": "a5481d1f3be2ca3da9f2e208c18650a6eeafe3795edb2ec126d9527fb8ac24a6",
       "fingerprint": "10de:2684:988f0000",
-      "created_unix": 1795923657
+      "created_unix": 1796348234
     },
     {
       "kernel_id": "gemv_q",
@@ -955,24 +955,24 @@
       "shape_bucket": "m1_n512_k2048",
       "tensor": "30b attn_v",
       "params": {
-        "rows": 2,
-        "wg_size": 128
+        "rows": 1,
+        "wg_size": 64
       },
-      "median_ns": 13376.0,
+      "median_ns": 27232.0,
       "default_params": {
         "rows": 2,
         "wg_size": 128
       },
-      "default_median_ns": 13376.0,
-      "speedup_vs_default": 1.0,
+      "default_median_ns": 27552.0,
+      "speedup_vs_default": 1.0117508813160987,
       "configs_tried": 42,
       "configs_failed": 0,
       "grid": "full",
       "warmup": 10,
       "runs": 100,
-      "spv_hash": "e0e3c8b7aa74ea78466d18f2dcb09da51d2362cf5673a1b970c9e8c4c5b45597",
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
       "fingerprint": "10de:2684:988f0000",
-      "created_unix": 1795923649
+      "created_unix": 1796348220
     },
     {
       "kernel_id": "gemv_q",
@@ -987,24 +987,24 @@
       "shape_bucket": "m1_n768_k2048",
       "tensor": "30b expert gate/up",
       "params": {
-        "rows": 1,
-        "wg_size": 256
+        "rows": 2,
+        "wg_size": 128
       },
       "median_ns": 5440.0,
       "default_params": {
         "rows": 2,
         "wg_size": 128
       },
-      "default_median_ns": 5536.0,
-      "speedup_vs_default": 1.0176470588235293,
+      "default_median_ns": 5440.0,
+      "speedup_vs_default": 1.0,
       "configs_tried": 42,
       "configs_failed": 0,
       "grid": "full",
       "warmup": 10,
       "runs": 100,
-      "spv_hash": "e0e3c8b7aa74ea78466d18f2dcb09da51d2362cf5673a1b970c9e8c4c5b45597",
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
       "fingerprint": "10de:2684:988f0000",
-      "created_unix": 1795923657
+      "created_unix": 1796348234
     },
     {
       "kernel_id": "gemv_q",
@@ -1022,21 +1022,21 @@
         "rows": 2,
         "wg_size": 128
       },
-      "median_ns": 8096.0,
+      "median_ns": 8000.0,
       "default_params": {
         "rows": 2,
         "wg_size": 128
       },
-      "default_median_ns": 8096.0,
+      "default_median_ns": 8000.0,
       "speedup_vs_default": 1.0,
       "configs_tried": 42,
       "configs_failed": 0,
       "grid": "full",
       "warmup": 10,
       "runs": 100,
-      "spv_hash": "e0e3c8b7aa74ea78466d18f2dcb09da51d2362cf5673a1b970c9e8c4c5b45597",
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
       "fingerprint": "10de:2684:988f0000",
-      "created_unix": 1795923663
+      "created_unix": 1796348240
     },
     {
       "kernel_id": "gemv_q",
@@ -1051,24 +1051,24 @@
       "shape_bucket": "m1_n1536_k2048",
       "tensor": "30b expert gate+up fused",
       "params": {
-        "rows": 2,
-        "wg_size": 256
+        "rows": 3,
+        "wg_size": 128
       },
-      "median_ns": 5696.0,
+      "median_ns": 5760.0,
       "default_params": {
         "rows": 2,
         "wg_size": 128
       },
-      "default_median_ns": 6176.0,
-      "speedup_vs_default": 1.0842696629213484,
+      "default_median_ns": 6464.0,
+      "speedup_vs_default": 1.1222222222222222,
       "configs_tried": 42,
       "configs_failed": 0,
       "grid": "full",
       "warmup": 10,
       "runs": 100,
-      "spv_hash": "e0e3c8b7aa74ea78466d18f2dcb09da51d2362cf5673a1b970c9e8c4c5b45597",
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
       "fingerprint": "10de:2684:988f0000",
-      "created_unix": 1795923657
+      "created_unix": 1796348234
     },
     {
       "kernel_id": "gemv_q",
@@ -1086,21 +1086,21 @@
         "rows": 4,
         "wg_size": 128
       },
-      "median_ns": 5664.0,
+      "median_ns": 5760.0,
       "default_params": {
         "rows": 2,
         "wg_size": 128
       },
-      "default_median_ns": 6336.0,
-      "speedup_vs_default": 1.11864406779661,
+      "default_median_ns": 6432.0,
+      "speedup_vs_default": 1.1166666666666667,
       "configs_tried": 42,
       "configs_failed": 0,
       "grid": "full",
       "warmup": 10,
       "runs": 100,
-      "spv_hash": "e0e3c8b7aa74ea78466d18f2dcb09da51d2362cf5673a1b970c9e8c4c5b45597",
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
       "fingerprint": "10de:2684:988f0000",
-      "created_unix": 1795923658
+      "created_unix": 1796348235
     },
     {
       "kernel_id": "gemv_q",
@@ -1118,21 +1118,21 @@
         "rows": 1,
         "wg_size": 128
       },
-      "median_ns": 90848.0,
+      "median_ns": 194208.0,
       "default_params": {
         "rows": 2,
         "wg_size": 128
       },
-      "default_median_ns": 100576.0,
-      "speedup_vs_default": 1.1070799577315957,
+      "default_median_ns": 202624.0,
+      "speedup_vs_default": 1.043334981051244,
       "configs_tried": 42,
       "configs_failed": 0,
       "grid": "full",
       "warmup": 10,
       "runs": 100,
-      "spv_hash": "e0e3c8b7aa74ea78466d18f2dcb09da51d2362cf5673a1b970c9e8c4c5b45597",
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
       "fingerprint": "10de:2684:988f0000",
-      "created_unix": 1795923653
+      "created_unix": 1796348227
     },
     {
       "kernel_id": "gemv_q",
@@ -1150,21 +1150,21 @@
         "rows": 2,
         "wg_size": 128
       },
-      "median_ns": 10464.0,
+      "median_ns": 10496.0,
       "default_params": {
         "rows": 2,
         "wg_size": 128
       },
-      "default_median_ns": 10464.0,
+      "default_median_ns": 10496.0,
       "speedup_vs_default": 1.0,
       "configs_tried": 42,
       "configs_failed": 0,
       "grid": "full",
       "warmup": 10,
       "runs": 100,
-      "spv_hash": "e0e3c8b7aa74ea78466d18f2dcb09da51d2362cf5673a1b970c9e8c4c5b45597",
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
       "fingerprint": "10de:2684:988f0000",
-      "created_unix": 1795923642
+      "created_unix": 1796348207
     },
     {
       "kernel_id": "gemv_q",
@@ -1182,21 +1182,21 @@
         "rows": 2,
         "wg_size": 128
       },
-      "median_ns": 15392.0,
+      "median_ns": 15552.0,
       "default_params": {
         "rows": 2,
         "wg_size": 128
       },
-      "default_median_ns": 15392.0,
+      "default_median_ns": 15552.0,
       "speedup_vs_default": 1.0,
       "configs_tried": 42,
       "configs_failed": 0,
       "grid": "full",
       "warmup": 10,
       "runs": 100,
-      "spv_hash": "e0e3c8b7aa74ea78466d18f2dcb09da51d2362cf5673a1b970c9e8c4c5b45597",
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
       "fingerprint": "10de:2684:988f0000",
-      "created_unix": 1795923661
+      "created_unix": 1796348238
     },
     {
       "kernel_id": "gemv_q",
@@ -1214,21 +1214,21 @@
         "rows": 2,
         "wg_size": 128
       },
-      "median_ns": 36512.0,
+      "median_ns": 36928.0,
       "default_params": {
         "rows": 2,
         "wg_size": 128
       },
-      "default_median_ns": 36512.0,
+      "default_median_ns": 36928.0,
       "speedup_vs_default": 1.0,
       "configs_tried": 42,
       "configs_failed": 0,
       "grid": "full",
       "warmup": 10,
       "runs": 100,
-      "spv_hash": "e0e3c8b7aa74ea78466d18f2dcb09da51d2362cf5673a1b970c9e8c4c5b45597",
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
       "fingerprint": "10de:2684:988f0000",
-      "created_unix": 1795923666
+      "created_unix": 1796348243
     },
     {
       "kernel_id": "gemv_q",
@@ -1246,21 +1246,21 @@
         "rows": 3,
         "wg_size": 128
       },
-      "median_ns": 34848.0,
+      "median_ns": 35552.0,
       "default_params": {
         "rows": 2,
         "wg_size": 128
       },
-      "default_median_ns": 37472.0,
-      "speedup_vs_default": 1.0752984389348026,
+      "default_median_ns": 37856.0,
+      "speedup_vs_default": 1.0648064806480648,
       "configs_tried": 42,
       "configs_failed": 0,
       "grid": "full",
       "warmup": 10,
       "runs": 100,
-      "spv_hash": "e0e3c8b7aa74ea78466d18f2dcb09da51d2362cf5673a1b970c9e8c4c5b45597",
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
       "fingerprint": "10de:2684:988f0000",
-      "created_unix": 1795923663
+      "created_unix": 1796348240
     },
     {
       "kernel_id": "gemv_q",
@@ -1278,21 +1278,21 @@
         "rows": 4,
         "wg_size": 128
       },
-      "median_ns": 63776.0,
+      "median_ns": 65120.0,
       "default_params": {
         "rows": 2,
         "wg_size": 128
       },
-      "default_median_ns": 68512.0,
-      "speedup_vs_default": 1.0742599096838936,
+      "default_median_ns": 68928.0,
+      "speedup_vs_default": 1.0584766584766585,
       "configs_tried": 42,
       "configs_failed": 0,
       "grid": "full",
       "warmup": 10,
       "runs": 100,
-      "spv_hash": "e0e3c8b7aa74ea78466d18f2dcb09da51d2362cf5673a1b970c9e8c4c5b45597",
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
       "fingerprint": "10de:2684:988f0000",
-      "created_unix": 1795923664
+      "created_unix": 1796348241
     },
     {
       "kernel_id": "gemv_q",
@@ -1308,23 +1308,23 @@
       "tensor": "30b attn_v",
       "params": {
         "rows": 1,
-        "wg_size": 256
+        "wg_size": 128
       },
-      "median_ns": 5888.0,
+      "median_ns": 9984.0,
       "default_params": {
         "rows": 2,
         "wg_size": 128
       },
-      "default_median_ns": 8384.0,
-      "speedup_vs_default": 1.423913043478261,
+      "default_median_ns": 12832.0,
+      "speedup_vs_default": 1.2852564102564104,
       "configs_tried": 42,
       "configs_failed": 0,
       "grid": "full",
       "warmup": 10,
       "runs": 100,
-      "spv_hash": "9d8ca589bcf0e53126b9eaf7cca5d16d1154a9568ff7faec5c08150226150170",
+      "spv_hash": "c86c18e94fb7320391e9d0dbbf225eac25797ccaee87f4569ea6633741c9ac91",
       "fingerprint": "10de:2684:988f0000",
-      "created_unix": 1795923645
+      "created_unix": 1796348214
     },
     {
       "kernel_id": "gemv_q",
@@ -1342,21 +1342,21 @@
         "rows": 1,
         "wg_size": 256
       },
-      "median_ns": 11488.0,
+      "median_ns": 11392.0,
       "default_params": {
         "rows": 2,
         "wg_size": 128
       },
-      "default_median_ns": 19136.0,
-      "speedup_vs_default": 1.6657381615598885,
+      "default_median_ns": 19232.0,
+      "speedup_vs_default": 1.6882022471910112,
       "configs_tried": 42,
       "configs_failed": 0,
       "grid": "full",
       "warmup": 10,
       "runs": 100,
-      "spv_hash": "9d8ca589bcf0e53126b9eaf7cca5d16d1154a9568ff7faec5c08150226150170",
+      "spv_hash": "c86c18e94fb7320391e9d0dbbf225eac25797ccaee87f4569ea6633741c9ac91",
       "fingerprint": "10de:2684:988f0000",
-      "created_unix": 1795923662
+      "created_unix": 1796348239
     },
     {
       "kernel_id": "gemv_q",
@@ -1374,21 +1374,21 @@
         "rows": 1,
         "wg_size": 512
       },
-      "median_ns": 3936.0,
+      "median_ns": 3904.0,
       "default_params": {
         "rows": 2,
         "wg_size": 128
       },
-      "default_median_ns": 5056.0,
-      "speedup_vs_default": 1.2845528455284554,
+      "default_median_ns": 5312.0,
+      "speedup_vs_default": 1.360655737704918,
       "configs_tried": 42,
       "configs_failed": 0,
       "grid": "full",
       "warmup": 10,
       "runs": 100,
-      "spv_hash": "9d8ca589bcf0e53126b9eaf7cca5d16d1154a9568ff7faec5c08150226150170",
+      "spv_hash": "c86c18e94fb7320391e9d0dbbf225eac25797ccaee87f4569ea6633741c9ac91",
       "fingerprint": "10de:2684:988f0000",
-      "created_unix": 1795923657
+      "created_unix": 1796348235
     },
     {
       "kernel_id": "gemv_q",
@@ -1406,21 +1406,21 @@
         "rows": 1,
         "wg_size": 512
       },
-      "median_ns": 52704.0,
+      "median_ns": 53600.0,
       "default_params": {
         "rows": 2,
         "wg_size": 128
       },
-      "default_median_ns": 67488.0,
-      "speedup_vs_default": 1.2805100182149363,
+      "default_median_ns": 68192.0,
+      "speedup_vs_default": 1.2722388059701493,
       "configs_tried": 42,
       "configs_failed": 0,
       "grid": "full",
       "warmup": 10,
       "runs": 100,
-      "spv_hash": "9d8ca589bcf0e53126b9eaf7cca5d16d1154a9568ff7faec5c08150226150170",
+      "spv_hash": "c86c18e94fb7320391e9d0dbbf225eac25797ccaee87f4569ea6633741c9ac91",
       "fingerprint": "10de:2684:988f0000",
-      "created_unix": 1795923665
+      "created_unix": 1796348242
     },
     {
       "kernel_id": "gemv_q",
@@ -1438,21 +1438,21 @@
         "rows": 1,
         "wg_size": 512
       },
-      "median_ns": 270272.0,
+      "median_ns": 276832.0,
       "default_params": {
         "rows": 2,
         "wg_size": 128
       },
-      "default_median_ns": 278880.0,
-      "speedup_vs_default": 1.0318493961638646,
+      "default_median_ns": 283232.0,
+      "speedup_vs_default": 1.0231187145994682,
       "configs_tried": 42,
       "configs_failed": 0,
       "grid": "full",
       "warmup": 10,
       "runs": 100,
-      "spv_hash": "9d8ca589bcf0e53126b9eaf7cca5d16d1154a9568ff7faec5c08150226150170",
+      "spv_hash": "c86c18e94fb7320391e9d0dbbf225eac25797ccaee87f4569ea6633741c9ac91",
       "fingerprint": "10de:2684:988f0000",
-      "created_unix": 1795923661
+      "created_unix": 1796348238
     },
     {
       "kernel_id": "gemv_q",
@@ -1470,21 +1470,21 @@
         "rows": 1,
         "wg_size": 512
       },
-      "median_ns": 535072.0,
+      "median_ns": 547200.0,
       "default_params": {
         "rows": 2,
         "wg_size": 128
       },
-      "default_median_ns": 1469696.0,
-      "speedup_vs_default": 2.7467256743017763,
+      "default_median_ns": 1113888.0,
+      "speedup_vs_default": 2.035614035087719,
       "configs_tried": 42,
       "configs_failed": 0,
       "grid": "full",
       "warmup": 10,
       "runs": 100,
-      "spv_hash": "9d8ca589bcf0e53126b9eaf7cca5d16d1154a9568ff7faec5c08150226150170",
+      "spv_hash": "c86c18e94fb7320391e9d0dbbf225eac25797ccaee87f4569ea6633741c9ac91",
       "fingerprint": "10de:2684:988f0000",
-      "created_unix": 1795923672
+      "created_unix": 1796348249
     }
   ]
 }
