@@ -22,7 +22,7 @@ CUDA stacks hide this in libraries; a solo Vulkan runtime must **own** it early 
 | **M4b** | Runtime loads DB; fallback to YAML default if missing |
 | **M6a** | Each new op registers its grid in one schema |
 | **M13** | Wedge benchmark uses **autotuned** profiles, not hand-picked |
-| **AMD day 1** | `tune --device w7900` overnight; ship DB fragment in repo or download |
+| **M16 (consumer AMD / Intel day 1)** | overnight `tune` on each new card; ship DB fragment in repo or download |
 
 ## Profile DB (v1 schema)
 

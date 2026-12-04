@@ -56,7 +56,7 @@ CUDA stays default in **max-benchmark H100** land until you are within striking 
 |-------|--------|
 | v0.1 | 7B-class Q4 model, correct decode, competitive tokens/s on **4090** vs llama.cpp Vulkan |
 | v0.2 | **8–16 GB VRAM cap** with paging; beat llama.cpp on **throughput under cap** |
-| v0.3 | **Radeon Pro** same SPIR-V; profile DB picks AMD winners without shader changes |
+| v0.3 | **Affordable AMD and Intel consumer cards** run the same SPIR-V; profile DB picks each card's winners without shader changes (Radeon Pro follows for the R4 headline) |
 | v1.0 | Public leaderboard / blog reproducibility; strangers run your binary without CUDA |
 | v2.x | Image generation + one more modality match CUDA quality, win under a VRAM cap and beat ROCm on AMD; reproducible GenAI benches |
 

@@ -142,7 +142,7 @@ cargo test --release --workspace                                 # all CPU-refer
    - The ≥ 1.5× prefill target and the ≥ 1.3× best-decode target are met in every row.
    - Correctness: batched verify B=8 8/8, B=32 29/32, B=64 58/64, the same near-tie flips as before the GEMM change. B ≥ 32 decode now runs the tensor-core GEMM path.
    - A single 546-token prompt at the cap (18 cold): **4060 tok/s** (was 3298 at 491 tokens). An 841-token prompt: 5027.
-2. ~~M14 serve~~ ✓ (see "M14 `serve`" below). ~~M15 repro bundle~~ ✓ (see "M15 repro bundle" below). **M16 AMD day 1**: prep is done (see "M16 prep" below). What remains needs AMD hardware: run `repro/run.ps1 --bringup` on the 680M, then on a W7800/W7900, and commit the profiles and bands it writes. Still owed for the Phase 4 exit gate: an actual Linux run of `repro/run.sh`, and an external reader. Serve follow-ups are listed in the M14 block. The biggest one for the wedge is a shared KV pool, so that unused context doesn't push experts to host memory under the cap. The remaining gap at full VRAM is batched decode at B=8–16 vs llama.cpp CUDA (needs a GEMV that unpacks weights once for several columns, item 3).
+2. ~~M14 serve~~ ✓ (see "M14 `serve`" below). ~~M15 repro bundle~~ ✓ (see "M15 repro bundle" below). **M16 AMD day 1**: prep is done (see "M16 prep" below). What remains needs AMD hardware: run `repro/run.ps1 --bringup` on the 680M, then on a mid-range AMD RDNA card and an Intel Arc (M16 was retargeted 2026-12-03; the W7900 moves to R4), and commit the profiles and bands it writes. Still owed for the Phase 4 exit gate: an actual Linux run of `repro/run.sh`, and an external reader. Serve follow-ups are listed in the M14 block. The biggest one for the wedge is a shared KV pool, so that unused context doesn't push experts to host memory under the cap. The remaining gap at full VRAM is batched decode at B=8–16 vs llama.cpp CUDA (needs a GEMV that unpacks weights once for several columns, item 3).
 3. Batched-decode GEMV that unpacks weights once for several columns (probably int8 x + integer dot products, opt-in so the exact path stays). This is the remaining full-VRAM decode gap vs llama.cpp CUDA (B=8 332 vs 885).
 
 **Prefill GEMM (done 2026-11-29).** `gemm_qcm.glsl` rewritten. New `vulkan-llm-gemmq` times the prefill GEMM shapes of both models (dense and MoE-grouped, m = 512, checked against the scalar FP32 GEMM).
@@ -391,7 +391,7 @@ DONE         → M4 GEMM/GEMV (4090; 680M re-run pending)
 DONE         → M4a tune CLI, M4b loader, M5 roofline, M6 ops, M6a, M7 executor, M8 GGUF + tokenizer (4090)
 DONE         → M9–M13 (parity, VRAM budget, residency, overlap, wedge closed 2026-11-29)
 DONE         → M14 serve (2026-12-03), M15 repro bundle (2026-12-03; Linux run owed)
-YOU ARE HERE → M16 AMD day 1 (prep done; needs a run on AMD hardware)
+YOU ARE HERE → M16 consumer cards day 1 (prep done; needs runs on a mid-range AMD card and an Intel Arc)
 Critical     → M10–M12 residency → M13 VRAM wedge
 ```
 

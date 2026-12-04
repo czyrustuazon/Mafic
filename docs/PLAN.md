@@ -2,7 +2,7 @@
 
 Back: [VISION.md](../VISION.md) · [.task.md](../.task.md)
 
-Assumptions: **one developer**, **Rust + Vulkan**, **standalone runtime**, **autotuning is infrastructure** (not a late add-on), **4090 now → Radeon Pro later**.
+Assumptions: **one developer**, **Rust + Vulkan**, **standalone runtime**, **autotuning is infrastructure** (not a late add-on), **4090 now → affordable non-NVIDIA consumer cards (AMD RDNA, Intel Arc) at M16 → Radeon Pro later, for R4**.
 
 Time units are **calendar months** at sustained solo pace; adjust if part-time.
 
@@ -179,9 +179,11 @@ Refs: [workstreams/memory-orchestration.md](workstreams/memory-orchestration.md)
 |----|-----------|-----------|
 | M14 | `serve` | OpenAI-compatible `/v1/chat/completions` (minimal, streaming SSE); chat template from GGUF metadata |
 | M15 | Repro bundle | Script + model hash + profile DB + expected tokens/s band; runs on Linux and Windows |
-| M16 | AMD day 1 | W7800/W7900: same SPIR-V variant set, autotune run on card, commit `profiles/device/w7900.json` + autotune JSON |
+| M16 | Consumer cards day 1 | The same SPIR-V runs on **one mid-range AMD RDNA card (16 GB class, e.g. RX 7600 XT / RX 9060 XT 16GB)**, **one Intel Arc (e.g. B580 12 GB)** and the 680M iGPU. On each: `--bringup` passes (smoke, dossier, tune, parity), and the device profile, autotune JSON and repro band are committed. RESULTS has Qwen3-8B and Qwen3-30B-A3B rows at the card's real VRAM |
 
 **Exit gate:** External reader reproduces M13 or M15 numbers on 4090 from your repo instructions.
+
+**Why consumer cards first (decided 2026-12-03).** The project exists so local AI isn't limited to flagship NVIDIA cards. The proof is the same binary running well on cards people already own, not on a $4,000 workstation card. The current device requirements (Vulkan 1.3, subgroup size control, pinned subgroup 32) already admit NVIDIA GTX 10-series and later, all AMD RDNA, and probably Intel Arc. Legacy wave64-only GPUs (GCN: RX 470/570/580, Vega) are out of scope. The **W7900** moves to R4: it is where the "48 GB pro card, faster than ROCm" headline and the "does paging still matter at 48 GB" question get answered.
 
 ---
 
@@ -190,10 +192,15 @@ Refs: [workstreams/memory-orchestration.md](workstreams/memory-orchestration.md)
 Prioritize in order when prior phase exit gates hold:
 
 1. **Prefill fast path**: `VK_KHR_cooperative_matrix` GEMM variants (4090 tensor cores, RDNA3 WMMA), then blocked FMHA / flash-style attention; autotune block sizes. **First pass landed 2026-11-28** (`gemm_qcm` f16→f32 coopmat, `attn_prefill` scalar query blocks): 30B prefill 3329 tok/s warm (llama.cpp CUDA 9613); remaining: staging-bound GEMM, tensor-core attention, block-size autotune.
-2. **More quants**: Q5_K, Q8_0, IQ quants as demand dictates; `VK_KHR_shader_integer_dot_product` variants.
-3. **More MoE / GQA variants**: basic MoE (Qwen3-30B-A3B) is now in Phase 2. Later: shared experts, other routers (DeepSeek, Qwen3.x MoE), and smarter expert caching informed by M13.
-4. **Multi-GPU**: copy-engine staging first; true collectives last.
-5. **Intel / other Vulkan**: autotune DB row per vendor; same SPIR-V variants.
+2. **Speculative decoding** (added 2026-12-03, for budget cards). Batch-1 decode is limited by memory bandwidth: tok/s ≈ bandwidth ÷ bytes read per token, about 64 tok/s at most for Qwen3-8B Q4_K_M on a 320 GB/s RX 9060 XT. A small draft model proposes k tokens and the target model checks all k in one forward pass, so one read of the target's weights can yield several tokens. Typical gain is 1.5–2.5× at batch 1, depending on how often the draft is accepted.
+   - **Draft model:** a small model from the same family, sharing the tokenizer (e.g. Qwen3-0.6B/1.7B for Qwen3-8B and 30B-A3B). It runs on the same device, with its own KV cache and residency budget.
+   - **Verify pass:** reuse the prefill path for k+1 positions (`prefill_multi` already scores several positions in one pass). Roll back KV for rejected tokens. Greedy acceptance first, then rejection sampling, so the output distribution matches the target model exactly.
+   - **Later:** a draft-free variant (n-gram / prompt-lookup, or self-speculation), which needs no second model. Pick k per device with the autotuner.
+   - **Done when:** output matches plain decode (greedy: identical tokens; sampled: same distribution, checked statistically), and RESULTS shows the batch-1 speedup and acceptance rate on the 4090 and the M16 cards, including the 30B at a 16 GB cap. `serve` uses it for batch-1 requests.
+3. **More quants**: Q5_K, Q8_0, IQ quants as demand dictates (low-bit IQ3/IQ2 also cut bytes per token on low-bandwidth cards); `VK_KHR_shader_integer_dot_product` variants; 8-bit KV cache.
+4. **More MoE / GQA variants**: basic MoE (Qwen3-30B-A3B) is now in Phase 2. Later: shared experts, other routers (DeepSeek, Qwen3.x MoE), and smarter expert caching informed by M13.
+5. **Multi-GPU**: copy-engine staging first; true collectives last.
+6. **Other Vulkan** (Intel Arc is covered at M16): Intel iGPUs, Qualcomm/ARM; autotune DB row per vendor; same SPIR-V variants.
 
 ---
 
@@ -210,7 +217,7 @@ Prioritize in order when prior phase exit gates hold:
 | R1 | **Quality parity** | Output matches the reference implementation within the gate given for that milestone (like M9, not "looks right") |
 | R2 | **Near-parity on NVIDIA** | ≥ 0.8× the fastest CUDA stack on the 4090 at full VRAM |
 | R3 | **Win under a VRAM cap** | ≥ 1.3× the best offload mode of the CUDA stack (ComfyUI `--lowvram` / block-swap, diffusers CPU offload, llama.cpp partial offload) at the cap named in M17 |
-| R4 | **Win on AMD** | Beat PyTorch + ROCm on the W7900 (after M16). This is the headline: "same binary, faster than ROCm" |
+| R4 | **Win on AMD** | Beat PyTorch + ROCm on AMD: first on the M16 consumer card (where ROCm supports it), then on a W7900 (48 GB) when one is bought. This is the headline: "same binary, faster than ROCm" |
 
 R3 and R4 are the attention-getters, and they're also where the wedge is real. Diffusion and video DiT steps at thousands of tokens are **compute-bound**, so streaming weights over PCIe hides behind compute much better than LLM batch-1 decode does. Residency (M11/M12) carries over directly.
 
@@ -218,7 +225,7 @@ R3 and R4 are the attention-getters, and they're also where the wedge is real. D
 
 | ID | Milestone | Done when |
 |----|-----------|-----------|
-| M17 | **GenAI baselines + feasibility** (the M2b of Phase 6) | For each target model below, measure the CUDA reference on the 4090 at full VRAM and under a 12 GB and a 16 GB cap: llama.cpp `mtmd` (VLM), faster-whisper + whisper.cpp CUDA (STT), diffusers + ComfyUI + stable-diffusion.cpp CUDA (image), the reference PyTorch TTS, ComfyUI Wan/LTX workflows (video). Add PyTorch + ROCm numbers on the W7900 once M16 lands. Write a napkin model per modality in RESULTS, then **lock the target model, cap and R2/R3 numbers** for each |
+| M17 | **GenAI baselines + feasibility** (the M2b of Phase 6) | For each target model below, measure the CUDA reference on the 4090 at full VRAM and under a 12 GB and a 16 GB cap: llama.cpp `mtmd` (VLM), faster-whisper + whisper.cpp CUDA (STT), diffusers + ComfyUI + stable-diffusion.cpp CUDA (image), the reference PyTorch TTS, ComfyUI Wan/LTX workflows (video). Add PyTorch + ROCm numbers on the M16 AMD card (and the W7900 once bought). Write a napkin model per modality in RESULTS, then **lock the target model, cap and R2/R3 numbers** for each |
 | M18 | **Op set v2** | conv1d/2d/3d and transposed conv as implicit GEMM (scalar + coopmat variants); LayerNorm, GroupNorm, GELU, nearest/bilinear upsample; adaLN modulation; **non-causal tensor-core flash attention** for 4k–75k-token sequences (Phase 5.1 work generalized); cross-attention; BF16 and FP8 weights plus Q8_0/Q4_K for DiT GGUFs. Every op registers autotune ranges (M6a pattern) and passes vs a CPU reference |
 | M19 | **Loaders v2** | safetensors (diffusers layout and ComfyUI single-file), GGUF for non-LLM archs (stable-diffusion.cpp / ComfyUI-GGUF conventions, llama.cpp `mmproj`), LoRA merge at load time; tokenizers: SentencePiece unigram (T5), CLIP BPE; image/audio I/O (PNG, WAV, resampling) in a small `media` module |
 
@@ -233,7 +240,7 @@ The order is reuse first, then attention: the VLM is nearly free on top of the L
 | M22 | **Speech-to-text** | Whisper large-v3 and turbo | Conv front-end + encoder, decoder with cross-attention and KV cache, beam search, batched decode. **R1:** WER on a fixed LibriSpeech test-clean subset within 0.1 absolute of the reference. **R2:** real-time factor vs faster-whisper FP16. `/v1/audio/transcriptions` |
 | M23 | **Text-to-speech** | Pick at M17 by demand: an LLM-backbone TTS (reuses the decode path + a neural codec decoder) or a small non-autoregressive model | Codec/vocoder decoder (conv1d, transposed conv). **R1:** mel-spectrogram distance vs the reference under a fixed seed. **R2:** real-time factor and time to first audio chunk. Streaming `/v1/audio/speech` |
 | M24 | **Video generation** | Wan-class DiT (small model for bring-up, 14B as the wedge) or LTX-Video | 3D causal VAE (conv3d, temporal tiling), DiT over tens of thousands of tokens (flash attention required; sequence tiling to fit activations). **R1:** same latent-injection gate as M21. **R3 headline:** 14B under a 16 GB cap vs ComfyUI block-swap |
-| M25 | **GenAI repro + public bench** | All shipped modalities | M15-style bundle per modality (model hash, profile DB, expected band), 4090 + W7900, R2/R3/R4 tables published |
+| M25 | **GenAI repro + public bench** | All shipped modalities | M15-style bundle per modality (model hash, profile DB, expected band), 4090 + the M16 consumer cards (+ W7900 if bought), R2/R3/R4 tables published |
 
 **Solo rule (Phase 6):** one model per modality until its R1 gate passes, and one modality at a time. A modality that misses R2 after a time-boxed tuning pass ships anyway if it wins R3 or R4, with the gap documented in RESULTS (same honesty rule as the Phase 2 exit gate).
 
@@ -319,12 +326,12 @@ Copy to issues or `.task.md` as you go.
 - [x] M13 wedge benchmark, **closed 2026-11-29** ([profiling/m13-sweep](../profiling/m13-sweep/README.md)). Built from multi-sequence decode, per-expert residency, f16 KV + 2048-token chunks, async swaps, and the prefill GEMM rewrite. Compared at a matched 16 GB peak against the best fitting llama.cpp CUDA config per row, at any ubatch up to 4096 (`-ncmoe` 14–24). Prefill is **15.0 / 3.14 / 3.02 / 2.01 / 1.66×** at B=1/8/16/32/64 (target ≥ 1.5× met in every row). Decode is **1.51 / 1.31 / 1.23 / 5.3 / 5.1×**; best over all B is 1215 vs 282 tok/s = **4.3×** (target ≥ 1.3× met). Before the GEMM rewrite, llama.cpp at ub 4096 had cut B=64 prefill to 1.03×.
 - [x] M14 serve (2026-12-03): `vulkan-llm-serve`, OpenAI `/v1/chat/completions` + `/v1/completions` with SSE streaming, chat template from GGUF metadata (minijinja), continuous batching over the session's sequence slots, host sampling
 - [x] M15 repro bundle (2026-12-03): `repro/run.sh` / `repro/run.ps1` → `vulkan-llm-repro`. Models are pinned by HF revision + SHA-256 in `repro/manifest.json`, together with the profile DB and the expected tok/s bands per device slug (4090 recorded, ±15%: the 30B suite drifts up to 12% between sessions). It runs a batched verify + `vulkan-llm-batched` × 3 per suite. Tested end to end on Windows; Linux is type-checked only (`cargo check --target x86_64-unknown-linux-gnu`), not yet run. The external-reader exit gate is still open.
-- [ ] M16 AMD day 1. **Prep done 2026-12-04, no AMD run yet.**
+- [ ] M16 consumer cards day 1 (retargeted 2026-12-03 from W7800/W7900). **Prep done 2026-12-04, no AMD or Intel run yet.**
   - `repro/run.sh --bringup` does the day-1 checklist in one command: smoke, dossier, tune, validation pass, parity on both paths, then the suites (recording a band).
   - Pipelines check shared memory (SPIR-V reflection with the real spec constants) and subgroup pinning.
   - The GEMV x chunk and the prefill-attention KV tile shrink to fit 32 KiB devices (the 680M).
   - Allocation size is checked. Verified on the 4090 by emulating 32 KiB / 2 GiB limits.
-  - Owed: running it on the 680M and on a W7800/W7900.
+  - Owed: running it on the 680M, a mid-range AMD RDNA card and an Intel Arc. Add `intel` / `8086` to `VULKAN_LLM_PREFER_VENDOR` (today it accepts only `amd` and `nvidia`). The W7900 run moves to R4.
 - [ ] M17 GenAI baselines + napkin models → targets locked per modality
 - [ ] M18 op set v2 (conv, norms, non-causal flash attention, BF16/FP8)
 - [ ] M19 loaders v2 (safetensors, non-LLM GGUF, mmproj, LoRA, T5/CLIP tokenizers)

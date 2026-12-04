@@ -10,7 +10,8 @@ Back: [HANDOFF.md](HANDOFF.md) · [PLAN.md](PLAN.md)
 |------|-------------|
 | **Now** (any AMD with Vulkan: iGPU, RX, etc.) | `vulkan-llm-smoke` with AMD selected (below) |
 | **4090 primary dev** | Default device picker prefers NVIDIA discrete |
-| **W7800 / W7900 install day (M16)** | Smoke → dossier → full `tune` pass → compare RESULTS |
+| **M16 card install day** (mid-range AMD RDNA, Intel Arc) | `--bringup`: smoke → dossier → full `tune` pass → parity → compare RESULTS |
+| **W7900 (later, for R4)** | Same `--bringup`, then the ROCm comparison |
 | **Ongoing** | Every release: smoke on **both** vendors if both are in the machine |
 
 Subgroup **32** on NVIDIA is intentional alignment with RDNA3 **Wave32**. **Caveat:** AMD drivers typically report a *default* `subgroupSize` of **64** (which is what the smoke prints) while supporting 32–64 through subgroup size control. From M3 on, kernels request `requiredSubgroupSize = 32`, so check the dossier's `minSubgroupSize` / `maxSubgroupSize` / `requiredSubgroupSizeStages`, not the smoke's number.
@@ -80,7 +81,7 @@ and 8B parity (tensor-core and exact paths) pass, as of 2026-12-04.
 
 1. **Driver:** Recent AMD **Adrenalin / Pro** driver with Vulkan 1.3+.
 2. **Smoke:** `samples_ok: true`; `subgroup_size` logged (the default may read **64** on AMD, which is expected).
-3. **Dossier (M2):** write `profiles/device/w7900.json` (or SKU name from `device_name`); confirm 32 ∈ [`minSubgroupSize`, `maxSubgroupSize`] and COMPUTE ∈ `requiredSubgroupSizeStages`.
+3. **Dossier (M2):** write `profiles/device/<slug>.json` (named from `device_name`); confirm 32 ∈ [`minSubgroupSize`, `maxSubgroupSize`] and COMPUTE ∈ `requiredSubgroupSizeStages`.
 4. **Autotune (M4a+):** overnight `tune` for each kernel — **do not copy 4090 DB rows** ([autotuning.md](strategy/autotuning.md)).
 5. **Profile:** Radeon GPU Profiler (RGP) for LDS/occupancy; RenderDoc works on both vendors.
 6. **RESULTS.md:** duplicate benchmark rows with `GPU=amd` vs `nvidia`.
@@ -108,5 +109,6 @@ No shader fork unless profiling proves **Wave64** wins a specific kernel (second
 
 ## Success criteria (.task.md)
 
-- [ ] AMD: same SPIR-V + autotune → competitive decode on Radeon Pro.
+- [ ] M16: same SPIR-V + autotune → competitive decode on a mid-range AMD RDNA card and an Intel Arc. Intel uses the same `--bringup` steps; select it with `VULKAN_LLM_DEVICE_INDEX` until `VULKAN_LLM_PREFER_VENDOR` accepts `intel`.
+- [ ] Later (R4): the same on a Radeon Pro W7900.
 - [ ] M13 wedge scenario re-run on AMD (VRAM cap + paging when M10+ exists).
