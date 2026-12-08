@@ -1,9 +1,28 @@
 # Handoff — next session
 
 **Date scaffolded:** 2026-11-20  
-**Milestone status (2026-11-28):** **M0–M9 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** **M9 parity vs llama.cpp passes on both models.** Speed work done (decode 0.85× llama.cpp Vulkan). **M10 VRAM budget, M11 residency and M12 copy/compute overlap done** (30B under a 16 GB cap: prefill 2984 tok/s). Multi-sequence batched decode done. **M13 per-expert residency done (2026-11-29):** at 16 GB, B=32 decode 512 tok/s (1.45× llama.cpp CUDA's best batched decode at the cap), B=1 142 (CUDA 109), prefill 2650–3028. **llama.cpp sweep + f16 KV / 2048-token chunks done:** at a matched 16 GB peak we beat the best fitting llama.cpp CUDA config in every row (decode 1.11–3.5×, best over B 2.9×; prefill 1.46–9.8×, ≥ 1.5× except B=64). **Async swaps + multi-column LM head done (uncommitted):** prefill at B ≥ 8 settles the expert pools during decode (B=8 3785 → 4479 tok/s, B=64 1.47× CUDA); 16 GB decode 151/291/339/515/788 at B=1–64. **M13 closed (2026-11-29)** after the prefill GEMM rewrite. Against the best fitting llama.cpp CUDA config per row (any ubatch, up to 4096), prefill is 15.0 / 3.14 / 3.02 / 2.01 / 1.66× and decode 1.51 / 1.31 / 1.23 / 5.3 / 5.1× at B=1/8/16/32/64. Best decode over all B is 1215 vs 282 (4.3×). **M14 serve done (2026-12-03):** `vulkan-llm-serve`, an OpenAI-compatible server with streaming and continuous batching. **M15 repro bundle done (2026-12-03):** `repro/run.sh` / `repro/run.ps1`. It checks model hashes, verifies batched correctness and compares throughput with the recorded 4090 bands. The 30B at 16 GiB reproduces M13 within −5% to +2%. **M16 prep done (2026-12-04), no AMD hardware run yet:** `repro/run.sh --bringup` runs the whole day-1 checklist, and the 32 KiB shared-memory / 2 GiB allocation limits of the 680M are handled (see "M16 prep" below).
+**Milestone status (2026-11-28):** **M0–M9 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** **M9 parity vs llama.cpp passes on both models.** Speed work done (decode 0.85× llama.cpp Vulkan). **M10 VRAM budget, M11 residency and M12 copy/compute overlap done** (30B under a 16 GB cap: prefill 2984 tok/s). Multi-sequence batched decode done. **M13 per-expert residency done (2026-11-29):** at 16 GB, B=32 decode 512 tok/s (1.45× llama.cpp CUDA's best batched decode at the cap), B=1 142 (CUDA 109), prefill 2650–3028. **llama.cpp sweep + f16 KV / 2048-token chunks done:** at a matched 16 GB peak we beat the best fitting llama.cpp CUDA config in every row (decode 1.11–3.5×, best over B 2.9×; prefill 1.46–9.8×, ≥ 1.5× except B=64). **Async swaps + multi-column LM head done (uncommitted):** prefill at B ≥ 8 settles the expert pools during decode (B=8 3785 → 4479 tok/s, B=64 1.47× CUDA); 16 GB decode 151/291/339/515/788 at B=1–64. **M13 closed (2026-11-29)** after the prefill GEMM rewrite. Against the best fitting llama.cpp CUDA config per row (any ubatch, up to 4096), prefill is 15.0 / 3.14 / 3.02 / 2.01 / 1.66× and decode 1.51 / 1.31 / 1.23 / 5.3 / 5.1× at B=1/8/16/32/64. Best decode over all B is 1215 vs 282 (4.3×). **M14 serve done (2026-12-03):** `vulkan-llm-serve`, an OpenAI-compatible server with streaming and continuous batching. **M15 repro bundle done (2026-12-03):** `repro/run.sh` / `repro/run.ps1`. It checks model hashes, verifies batched correctness and compares throughput with the recorded 4090 bands. The 30B at 16 GiB reproduces M13 within −5% to +2%. **M16 prep done (2026-12-04), no AMD hardware run yet:** `repro/run.sh --bringup` runs the whole day-1 checklist, and the 32 KiB shared-memory / 2 GiB allocation limits of the 680M are handled (see "M16 prep" below). **Split-K batched decode done (2026-12-04):** at the 16 GiB cap, decode B=8/16 is now 361/541 tok/s, 1.60× / 1.92× llama.cpp CUDA (see "Split-K batched decode" below).
 
-## ▶ Resume here (2026-11-29, after M13 per-expert residency; jump to "M13 per-expert residency" below)
+## ▶ Resume here (2026-12-04)
+
+**State.** Everything is committed on `main` (last: `3460ab2` split-K). Tests are green (30 test binaries), parity passes 3/3 on both models, the Linux target type-checks, and the 4090 repro bands were re-recorded today. Commits are GPG-signed, so the user commits; Claude stages and writes the message file.
+
+**Today's work, newest first** (details in the named blocks below):
+1. **Split-K batched decode.** Dense GEMM from 4 rows, MoE GEMM from 16, split-K for small-m dense tensor-core GEMMs. Full VRAM: 8B B=16 234 → 876 tok/s. Cap: B=8/16 1.60× / 1.92× llama.cpp CUDA.
+2. **M16 prep.** Portability guards (shared memory reflected from SPIR-V, subgroup pinning, allocation cap), 32 KiB fallbacks, `--bringup`.
+3. **M15 repro bundle.** `repro/`, `vulkan-llm-repro`, manifest with model hashes and bands.
+
+**Next, in order:**
+1. **M16 on real hardware** (PLAN retargeted it 2026-12-03 to consumer cards): run `repro/run.ps1 --bringup --models <dir>` on the 680M, then a mid-range AMD RDNA card (RX 7600 XT / 9060 XT 16GB) and an Intel Arc (B580). Commit the dossier, autotune JSON and band each writes.
+   - Before the Arc: `VULKAN_LLM_PREFER_VENDOR` accepts only `amd` / `nvidia`; add `intel` (vendor 0x8086).
+   - Unknowns are listed in "M16 prep".
+2. **MoE batched decode at B=8–16, full VRAM** (Next item 3): 30B B=8 430 vs llama.cpp CUDA 885. Read each expert once for all its slots.
+3. **Session drift.**
+   - 30B repro sessions vary by up to 12% (tolerance raised to ±15%).
+   - New lead: the driver sometimes reports an 11.27 GiB VK_EXT_memory_budget with the 30B loaded at full VRAM, so `memory_check` aborts multi-row full-VRAM `vulkan-llm-batched` runs. Workaround: one `--npl` per process.
+   - Log the budget and `nvidia-smi -q -d PERFORMANCE,CLOCK` during runs.
+4. **Owed for the Phase 4 exit gate:** a real Linux run of `repro/run.sh`, and an external reader.
+5. **After M16, per PLAN:** the public write-up (our numbers vs CUDA), then speculative decoding for batch-1 on budget cards.
 
 **What runs now:**
 
@@ -19,6 +38,8 @@ repro/run.ps1 --models <dir> [--suite 8b|30b-16g] [--runs 3] [--skip-tests]   # 
 repro/run.ps1 --bringup --models <dir> [--skip-tune]                           # M16 new-device bring-up
 cargo test --release --workspace                                 # all CPU-reference tests
 ```
+
+M8-era snapshot (2026-11-28; current numbers are in the repro bands and RESULTS):
 
 | Model (Q4_K_M, 4090) | Decode (short ctx) | Prefill (552 tok) | llama.cpp CUDA |
 |---|---|---|---|
