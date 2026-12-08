@@ -14,7 +14,6 @@
 
 **Next, in order:**
 1. **M16 on real hardware** (PLAN retargeted it 2026-12-03 to consumer cards): run `repro/run.ps1 --bringup --models <dir>` on the 680M, then a mid-range AMD RDNA card (RX 7600 XT / 9060 XT 16GB) and an Intel Arc (B580). Commit the dossier, autotune JSON and band each writes.
-   - Before the Arc: `VULKAN_LLM_PREFER_VENDOR` accepts only `amd` / `nvidia`; add `intel` (vendor 0x8086).
    - Unknowns are listed in "M16 prep".
 2. **MoE batched decode at B=8–16, full VRAM** (Next item 3): 30B B=8 430 vs llama.cpp CUDA 885. Read each expert once for all its slots.
 3. **Session drift.**
@@ -468,7 +467,7 @@ Toolchain on the mini PC (installed 2026-11-27): rustup stable (1.100), VS 2022 
 | `VULKAN_SDK` | LunarG SDK path; **required from M3** (`glslc`), recommended now (validation layers) |
 | `RUST_LOG` | `info` default on smoke binary (`RUST_LOG=vulkan=debug` shows validation info messages) |
 | `VULKAN_LLM_VALIDATION` | `1` enables `VK_LAYER_KHRONOS_validation` + debug-utils messenger (needs the SDK) |
-| `VULKAN_LLM_PREFER_VENDOR` | `amd` or `nvidia` when both GPUs are installed; see [testing-amd.md](testing-amd.md) |
+| `VULKAN_LLM_PREFER_VENDOR` | `amd`, `nvidia` or `intel` (or a hex vendor id) when several GPUs are installed; see [testing-amd.md](testing-amd.md) |
 | `VULKAN_LLM_DEVICE_INDEX` | Force Vulkan physical device index |
 
 ## AMD / Radeon Pro testing

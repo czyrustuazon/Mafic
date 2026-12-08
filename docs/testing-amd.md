@@ -31,6 +31,10 @@ cargo run -p vulkan-llm-runtime --bin vulkan-llm-smoke
 $env:VULKAN_LLM_PREFER_VENDOR = "nvidia"
 cargo run -p vulkan-llm-runtime --bin vulkan-llm-smoke
 
+# Prefer Intel (e.g. Arc B580; a discrete Arc wins over an Intel iGPU)
+$env:VULKAN_LLM_PREFER_VENDOR = "intel"
+cargo run -p vulkan-llm-runtime --bin vulkan-llm-smoke
+
 # Exact Vulkan physical device index (from enumerate order)
 $env:VULKAN_LLM_DEVICE_INDEX = "1"
 cargo run -p vulkan-llm-runtime --bin vulkan-llm-smoke
@@ -109,6 +113,6 @@ No shader fork unless profiling proves **Wave64** wins a specific kernel (second
 
 ## Success criteria (.task.md)
 
-- [ ] M16: same SPIR-V + autotune → competitive decode on a mid-range AMD RDNA card and an Intel Arc. Intel uses the same `--bringup` steps; select it with `VULKAN_LLM_DEVICE_INDEX` until `VULKAN_LLM_PREFER_VENDOR` accepts `intel`.
+- [ ] M16: same SPIR-V + autotune → competitive decode on a mid-range AMD RDNA card and an Intel Arc. Intel uses the same `--bringup` steps; select it with `VULKAN_LLM_PREFER_VENDOR=intel`.
 - [ ] Later (R4): the same on a Radeon Pro W7900.
 - [ ] M13 wedge scenario re-run on AMD (VRAM cap + paging when M10+ exists).

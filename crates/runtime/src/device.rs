@@ -102,7 +102,7 @@ impl DeviceContext {
         let physical_device =
             select_physical_device(&instance, &physical_devices).with_context(|| {
                 format!(
-                    "select Vulkan device (set VULKAN_LLM_DEVICE_INDEX or VULKAN_LLM_PREFER_VENDOR=amd|nvidia; see docs/testing-amd.md)"
+                    "select Vulkan device (set VULKAN_LLM_DEVICE_INDEX or VULKAN_LLM_PREFER_VENDOR=amd|nvidia|intel; see docs/testing-amd.md)"
                 )
             })?;
 
@@ -418,6 +418,17 @@ fn env_size(var: &str) -> Option<u64> {
 
 const VENDOR_AMD: u32 = 0x1002;
 const VENDOR_NVIDIA: u32 = 0x10DE;
+const VENDOR_INTEL: u32 = 0x8086;
+
+/// `VULKAN_LLM_PREFER_VENDOR` value → PCI vendor id (name or hex id, case-insensitive).
+fn parse_vendor(vendor: &str) -> Result<u32> {
+    Ok(match vendor.trim().to_ascii_lowercase().trim_start_matches("0x") {
+        "amd" | "1002" => VENDOR_AMD,
+        "nvidia" | "10de" => VENDOR_NVIDIA,
+        "intel" | "8086" => VENDOR_INTEL,
+        _ => bail!("unknown VULKAN_LLM_PREFER_VENDOR={vendor:?} (use amd, nvidia or intel)"),
+    })
+}
 
 fn select_physical_device(
     instance: &Instance,
@@ -438,12 +449,7 @@ fn select_physical_device(
     }
 
     if let Ok(vendor) = std::env::var("VULKAN_LLM_PREFER_VENDOR") {
-        let vendor_id = match vendor.to_ascii_lowercase().as_str() {
-            "amd" | "1002" => VENDOR_AMD,
-            "nvidia" | "10de" => VENDOR_NVIDIA,
-            other => bail!("unknown VULKAN_LLM_PREFER_VENDOR={other:?} (use amd or nvidia)"),
-        };
-        return pick_by_vendor(instance, candidates, vendor_id);
+        return pick_by_vendor(instance, candidates, parse_vendor(&vendor)?);
     }
 
     pick_by_default_score(instance, candidates)
@@ -628,4 +634,19 @@ fn has_device_extension(instance: &Instance, pdev: vk::PhysicalDevice, name: &CS
     unsafe { instance.enumerate_device_extension_properties(pdev) }
         .map(|exts| exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == name)))
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_vendor_names_and_ids() {
+        assert_eq!(parse_vendor("amd").unwrap(), VENDOR_AMD);
+        assert_eq!(parse_vendor("NVIDIA").unwrap(), VENDOR_NVIDIA);
+        assert_eq!(parse_vendor("intel").unwrap(), VENDOR_INTEL);
+        assert_eq!(parse_vendor("0x8086").unwrap(), VENDOR_INTEL);
+        assert_eq!(parse_vendor("10DE").unwrap(), VENDOR_NVIDIA);
+        assert!(parse_vendor("qualcomm").is_err());
+    }
 }
