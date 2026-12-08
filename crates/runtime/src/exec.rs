@@ -559,11 +559,23 @@ impl<'a> Recorder<'a> {
     /// for timeline `wait_next` (e.g. a copy-queue value). One-time recordings only. Work in
     /// the new segment is ordered after the old one by a [`Self::barrier`] (same queue).
     pub fn split(&mut self, signal: (vk::Semaphore, u64), wait_next: (vk::Semaphore, u64)) -> Result<()> {
-        ensure!(self.recording && self.one_time, "split needs a one-time recording in progress");
+        self.next_segment(Some(signal), Some(wait_next))
+    }
+
+    /// Submit what is recorded so far without waiting and keep recording into a fresh
+    /// command buffer (one-time recordings only). Splits long work (a prefill chunk) into
+    /// several submissions so none outlasts the OS GPU timeout (Windows TDR: 2 s) on slow
+    /// GPUs. Ordering: same queue, and the new segment starts with a [`Self::barrier`].
+    pub fn flush(&mut self) -> Result<()> {
+        self.next_segment(None, None)
+    }
+
+    fn next_segment(&mut self, signal: Option<(vk::Semaphore, u64)>, wait_next: Option<(vk::Semaphore, u64)>) -> Result<()> {
+        ensure!(self.recording && self.one_time, "split / flush need a one-time recording in progress");
         let device = &self.ctx.device;
         unsafe { device.end_command_buffer(self.cmd)? };
-        submit_cmd(self.ctx, self.ctx.compute_queue, self.cmd, self.pending_wait.take(), Some(signal), vk::Fence::null())?;
-        self.pending_wait = Some(wait_next);
+        submit_cmd(self.ctx, self.ctx.compute_queue, self.cmd, self.pending_wait.take(), signal, vk::Fence::null())?;
+        self.pending_wait = wait_next;
         if self.segments == self.extra.len() {
             let cb = unsafe {
                 device.allocate_command_buffers(

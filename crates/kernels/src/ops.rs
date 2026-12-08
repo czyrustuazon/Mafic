@@ -16,6 +16,66 @@ use crate::matmul::{GemmConfig, GemvConfig};
 use crate::profile::KernelProfiles;
 use crate::quant::{QType, QK};
 
+/// Skips the cooperative-matrix speed check (A/B runs on emulated coopmat).
+pub const FORCE_COOPMAT_ENV: &str = "MAFIC_FORCE_COOPMAT";
+
+/// Whether the tensor-core GEMM is worth using on this device: false when it is more than
+/// 4x slower than the scalar GEMM on a small q4k shape. Some drivers advertise cooperative
+/// matrices on GPUs without matrix hardware and emulate them (the Radeon 680M, RDNA2: ~190x
+/// slower than scalar), and there a single prefill submit outlasts the Windows 2 s GPU
+/// timeout and resets the driver. Real tensor cores are faster or, at this tiny shape,
+/// within submit overhead of scalar. Measured once per device per process.
+fn coopmat_fast(ops: &mut Ops) -> Result<bool> {
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static CACHE: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+    if std::env::var(FORCE_COOPMAT_ENV).is_ok_and(|v| v == "1") {
+        return Ok(true);
+    }
+    let ctx = ops.ctx;
+    let key = ctx.device_name().to_string_lossy().into_owned();
+    let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(&fast) = cache.get_or_insert_with(HashMap::new).get(&key) {
+        return Ok(fast);
+    }
+    // 64 x 256 x 1024: microseconds on real hardware, ~10 ms where coopmat is emulated.
+    let (m, n, k) = (64u32, 256u32, 1024u32);
+    let q = QType::Q4K;
+    let w = DeviceBuffer::new(ctx, q.matrix_bytes(n as usize, k as usize) as u64)?;
+    let a = DeviceBuffer::new(ctx, (m * k * 4) as u64)?;
+    let c = DeviceBuffer::new(ctx, (m * n * 4) as u64)?;
+    let time = |o: &Ops| -> Result<f64> {
+        let mut best = f64::MAX;
+        for _ in 0..4 {
+            let mut rec = Recorder::new(ctx)?;
+            let mut arena = DescriptorArena::new(ctx);
+            rec.begin()?;
+            o.gemm_q(&mut rec, &mut arena, q, w.whole(), a.whole(), c.whole(), None, m, n, k, 1, false)?;
+            let t = Instant::now();
+            rec.submit_wait()?;
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        Ok(best)
+    };
+    let t_cm = time(ops)?;
+    let cm = ops.gemm_cm.take();
+    let t_sc = time(ops);
+    ops.gemm_cm = cm;
+    let t_sc = t_sc?;
+    let fast = t_cm <= 4.0 * t_sc;
+    if fast {
+        log::debug!("coopmat GEMM {:.3} ms vs scalar {:.3} ms: using tensor cores", t_cm * 1e3, t_sc * 1e3);
+    } else {
+        log::warn!(
+            "cooperative matrices on {key} look emulated (GEMM {:.2} ms vs scalar {:.3} ms): prefill uses the scalar GEMM ({FORCE_COOPMAT_ENV}=1 to override)",
+            t_cm * 1e3,
+            t_sc * 1e3
+        );
+    }
+    cache.get_or_insert_with(HashMap::new).insert(key, fast);
+    Ok(fast)
+}
+
 fn push(vals: &[u32]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
@@ -300,7 +360,7 @@ impl<'a> Ops<'a> {
         let row = |name: &str, buffers: u32, push_bytes: u32| {
             pipeline(ctx, name, buffers, push_bytes, &[(0, ROW_WG)], true, ROW_WG)
         };
-        Ok(Self {
+        let mut ops = Self {
             ctx,
             gemv_cfg,
             gemv,
@@ -356,7 +416,11 @@ impl<'a> Ops<'a> {
                 None
             },
             splitk_max: std::env::var(SPLITK_ENV).ok().and_then(|v| v.parse().ok()).unwrap_or(64),
-        })
+        };
+        if ops.gemm_cm.is_some() && !coopmat_fast(&mut ops)? {
+            ops.disable_coopmat();
+        }
+        Ok(ops)
     }
 
     /// K slices for a dense tensor-core GEMM: enough to reach [`SPLITK_TARGET_WGS`]

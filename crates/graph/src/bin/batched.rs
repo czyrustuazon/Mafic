@@ -135,7 +135,7 @@ fn main() -> Result<()> {
                 }
             }
             // Below the GEMM threshold every row runs the same GEMV as alone.
-            let exact_expected = (b as u32) < gemm_min_tokens(coopmat);
+            let exact_expected = (b as u32) < gemm_min_tokens(sess.uses_coopmat());
             let ok = matched == b || !exact_expected;
             all_ok &= ok;
             if json {

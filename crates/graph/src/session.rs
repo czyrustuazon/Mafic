@@ -51,6 +51,16 @@ impl Default for SessionConfig {
 /// (2048 costs one more cold expert per layer than 512; decode unchanged).
 const MOE_CHUNK: u32 = 2048;
 
+/// Forward calls of more rows than this submit once per layer ([`Recorder::flush`]), so a
+/// slow GPU stays under the OS GPU timeout (Windows TDR: 2 s per submission). Discrete GPUs:
+/// prefill chunks only (decode keeps one submission per step). Integrated GPUs: every
+/// multi-row call (the 680M takes ~0.9 s per Qwen3-8B decode step at B=16, ~1.8 s at 32).
+fn flush_min_rows(ctx: &DeviceContext) -> u32 {
+    let min = if ctx.properties.device_type == ash::vk::PhysicalDeviceType::INTEGRATED_GPU { 1 } else { 64 };
+    log::debug!("per-layer submissions above {min} rows");
+    min
+}
+
 /// MOE_CHUNK, overridable with MAFIC_MOE_CHUNK (tests: force sub-chunking on short prompts).
 fn moe_chunk() -> u32 {
     std::env::var("MAFIC_MOE_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&v: &u32| v > 0).unwrap_or(MOE_CHUNK)
@@ -123,6 +133,8 @@ struct Capture<'a> {
 struct Graph<'a, 'm> {
     model: &'m Model<'a>,
     ops: Ops<'a>,
+    /// Chunks of more rows than this submit once per layer ([`flush_min_rows`]).
+    flush_min_rows: u32,
     cfg: SessionConfig,
     k_cache: Vec<DeviceBuffer<'a>>,
     v_cache: Vec<DeviceBuffer<'a>>,
@@ -417,6 +429,7 @@ impl<'a, 'm> Session<'a, 'm> {
             (None, None)
         };
         let g = Graph {
+            flush_min_rows: flush_min_rows(ctx),
             model,
             ops,
             k_cache,
@@ -1312,6 +1325,11 @@ impl<'a> Graph<'a, '_> {
             if let Some(cap) = cap {
                 let len = t as u64 * c.dim as u64 * f;
                 rec.copy(x, cap.hidden.slice(li as u64 * mb * c.dim as u64 * f, len), len);
+            }
+            // Prefill: one submission per layer, so a slow GPU stays under the OS GPU timeout
+            // (the 680M runs a 2048-token Qwen3-8B chunk in ~20 s, one layer in ~0.6 s).
+            if t > self.flush_min_rows && li + 1 < m.layers.len() {
+                rec.flush()?;
             }
         }
 
