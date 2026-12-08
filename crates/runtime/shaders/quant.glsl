@@ -91,24 +91,29 @@ int q6k_scale(uint b, uint idx) {
 }
 
 void dq(uint block, uint lane, out float v[8]) {
+    // `precise`: without it the AMD compiler rewrites this decode differently in the NCOL = 1
+    // and NCOL > 1 gemv_q pipelines (results a few ulps apart), and batched decode must match
+    // decode alone bit for bit.
+    precise float pv[8];
     const uint b = block * 210u;
     const float d = unpackHalf2x16(q_byte(b + 208u) | (q_byte(b + 209u) << 8)).x;
     const uint n = lane >> 4, u = lane & 15u;
     const uint is = u >> 3; // l / 16 for l in {2u, 2u+1}
-    const float s0 = d * float(q6k_scale(b, 8u * n + is + 0u));
-    const float s1 = d * float(q6k_scale(b, 8u * n + is + 2u));
-    const float s2 = d * float(q6k_scale(b, 8u * n + is + 4u));
-    const float s3 = d * float(q6k_scale(b, 8u * n + is + 6u));
+    precise const float s0 = d * float(q6k_scale(b, 8u * n + is + 0u));
+    precise const float s1 = d * float(q6k_scale(b, 8u * n + is + 2u));
+    precise const float s2 = d * float(q6k_scale(b, 8u * n + is + 4u));
+    precise const float s3 = d * float(q6k_scale(b, 8u * n + is + 6u));
     for (uint li = 0; li < 2u; ++li) {
         const uint l = 2u * u + li;
         const uint qa = q_byte(b + 64u * n + l);
         const uint qb = q_byte(b + 64u * n + l + 32u);
         const uint qh = q_byte(b + 128u + 32u * n + l);
-        v[li + 0u] = s0 * float(int((qa & 0xFu) | (((qh >> 0) & 3u) << 4)) - 32);
-        v[li + 2u] = s1 * float(int((qb & 0xFu) | (((qh >> 2) & 3u) << 4)) - 32);
-        v[li + 4u] = s2 * float(int((qa >> 4) | (((qh >> 4) & 3u) << 4)) - 32);
-        v[li + 6u] = s3 * float(int((qb >> 4) | (((qh >> 6) & 3u) << 4)) - 32);
+        pv[li + 0u] = s0 * float(int((qa & 0xFu) | (((qh >> 0) & 3u) << 4)) - 32);
+        pv[li + 2u] = s1 * float(int((qb & 0xFu) | (((qh >> 2) & 3u) << 4)) - 32);
+        pv[li + 4u] = s2 * float(int((qa >> 4) | (((qh >> 4) & 3u) << 4)) - 32);
+        pv[li + 6u] = s3 * float(int((qb >> 4) | (((qh >> 6) & 3u) << 4)) - 32);
     }
+    v = pv;
 }
 
 #endif

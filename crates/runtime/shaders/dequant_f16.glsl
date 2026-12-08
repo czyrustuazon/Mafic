@@ -11,6 +11,7 @@ layout(set = 0, binding = 1) writeonly buffer Out { uint outh[]; };
 layout(push_constant) uniform Push { uint blocks; };
 
 #include "quant.glsl"
+#include "f16_round.glsl"
 
 void main() {
     const uint lane = gl_LocalInvocationID.x & 31u;
@@ -20,7 +21,7 @@ void main() {
         dq(block, lane, v);
         for (uint p = 0; p < 4u; ++p) {
             const uint idx = block * QK + dq_index(lane, 2u * p);
-            outh[idx >> 1] = packHalf2x16(vec2(v[2u * p], v[2u * p + 1u]));
+            outh[idx >> 1] = packHalf2x16(f16_rne(vec2(v[2u * p], v[2u * p + 1u])));
         }
     }
 }

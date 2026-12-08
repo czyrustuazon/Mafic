@@ -21,7 +21,7 @@ void main() {
     const uint t = gl_WorkGroupID.y;
     const uint dst = (kvbase[t] + pos[t]) * width;
     for (uint i = gl_GlobalInvocationID.x; i < width; i += gl_NumWorkGroups.x * WG_SIZE) {
-        kc[dst + i] = KV_T(k[t * width + i]);
-        vc[dst + i] = KV_T(v[t * width + i]);
+        kc[dst + i] = KV_ST(k[t * width + i]);
+        vc[dst + i] = KV_ST(v[t * width + i]);
     }
 }

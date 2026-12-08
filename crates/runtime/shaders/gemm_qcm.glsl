@@ -86,6 +86,7 @@ uint k_end() {
 
 #include "quant.glsl"
 #include "emap.glsl"
+#include "f16_round.glsl"
 
 shared f16vec2 ta[BM * BKP2]; // A tile, row-major: values (m, kk) at pair m * BKP2 + kk / 2
 shared f16vec2 tb[BN * BKP2]; // B tile, (n, kk) at pair n * BKP2 + kk / 2 (column-major K × N)
@@ -108,8 +109,8 @@ void load_a(uint tid, uint k0) {
 
 void convert_a() {
     for (uint r = 0; r < A_V4; ++r) {
-        pa[2u * r] = f16vec2(ra[r].xy);
-        pa[2u * r + 1u] = f16vec2(ra[r].zw);
+        pa[2u * r] = f16vec2(f16_rne(ra[r].xy));
+        pa[2u * r + 1u] = f16vec2(f16_rne(ra[r].zw));
     }
 }
 
@@ -185,8 +186,8 @@ void convert_b(uint k0, uint n0, uint e, uint nb) {
         const uint q = rb_q[w];
         for (uint b = 0; b < 4u; b += 2u) {
             const uint q0 = q >> (8u * b), q1 = q >> (8u * b + 8u);
-            pb[2u * w + b / 2u] = f16vec2(d0 * float(q0 & 0xFu) - m0, d0 * float(q1 & 0xFu) - m0);
-            pb[8u + 2u * w + b / 2u] = f16vec2(d1 * float((q0 >> 4) & 0xFu) - m1, d1 * float((q1 >> 4) & 0xFu) - m1);
+            pb[2u * w + b / 2u] = f16vec2(f16_rne(vec2(d0 * float(q0 & 0xFu) - m0, d0 * float(q1 & 0xFu) - m0)));
+            pb[8u + 2u * w + b / 2u] = f16vec2(f16_rne(vec2(d1 * float((q0 >> 4) & 0xFu) - m1, d1 * float((q1 >> 4) & 0xFu) - m1)));
         }
     }
 }
@@ -282,10 +283,10 @@ void convert_b(uint kn, uint n0, uint e, uint nb) {
     for (uint w = 0; w < 4u; ++w) {
         for (uint b = 0; b < 4u; b += 2u) {
             const uint i = 2u * w + b / 2u;
-            pb[i] = f16vec2(q6v(rb_l0, rb_hq, w, b, 0u, 0u, s0), q6v(rb_l0, rb_hq, w, b + 1u, 0u, 0u, s0));
-            pb[8u + i] = f16vec2(q6v(rb_l1, rb_hq, w, b, 0u, 2u, s1), q6v(rb_l1, rb_hq, w, b + 1u, 0u, 2u, s1));
-            pb2[i] = f16vec2(q6v(rb_l0, rb_hq, w, b, 4u, 4u, s2), q6v(rb_l0, rb_hq, w, b + 1u, 4u, 4u, s2));
-            pb2[8u + i] = f16vec2(q6v(rb_l1, rb_hq, w, b, 4u, 6u, s3), q6v(rb_l1, rb_hq, w, b + 1u, 4u, 6u, s3));
+            pb[i] = f16vec2(f16_rne(vec2(q6v(rb_l0, rb_hq, w, b, 0u, 0u, s0), q6v(rb_l0, rb_hq, w, b + 1u, 0u, 0u, s0))));
+            pb[8u + i] = f16vec2(f16_rne(vec2(q6v(rb_l1, rb_hq, w, b, 0u, 2u, s1), q6v(rb_l1, rb_hq, w, b + 1u, 0u, 2u, s1))));
+            pb2[i] = f16vec2(f16_rne(vec2(q6v(rb_l0, rb_hq, w, b, 4u, 4u, s2), q6v(rb_l0, rb_hq, w, b + 1u, 4u, 4u, s2))));
+            pb2[8u + i] = f16vec2(f16_rne(vec2(q6v(rb_l1, rb_hq, w, b, 4u, 6u, s3), q6v(rb_l1, rb_hq, w, b + 1u, 4u, 6u, s3))));
         }
     }
 }
@@ -301,7 +302,7 @@ void convert_b(uint k0, uint n0, uint e, uint nb) {
     for (uint i = 0; i < 16u; ++i) {
         const uint kk = (i < 8u ? 16u * part : 32u + 16u * part) + 2u * (i % 8u);
         const uint gk = k0 + kk;
-        pb[i] = gn < n ? f16vec2(dq1((e * n + gn) * nb + gk / QK, gk % QK), dq1((e * n + gn) * nb + (gk + 1u) / QK, (gk + 1u) % QK)) : f16vec2(0.0);
+        pb[i] = gn < n ? f16vec2(f16_rne(vec2(dq1((e * n + gn) * nb + gk / QK, gk % QK), dq1((e * n + gn) * nb + (gk + 1u) / QK, (gk + 1u) % QK)))) : f16vec2(0.0);
     }
 }
 #endif

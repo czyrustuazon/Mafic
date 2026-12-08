@@ -1,0 +1,1490 @@
+{
+  "schema_version": 1,
+  "device": {
+    "name": "AMD Radeon(TM) Graphics",
+    "slug": "amd-radeon-tm-graphics-1681",
+    "fingerprint": "1002:1681:0080014b"
+  },
+  "entries": [
+    {
+      "kernel_id": "gemm",
+      "variant": "scalar",
+      "dtype": "f16w_f32acc",
+      "subgroup_size": null,
+      "shape": {
+        "m": 512,
+        "n": 128,
+        "k": 2048
+      },
+      "shape_bucket": "m512_n128_k2048",
+      "tensor": "ffn_gate_inp (router)",
+      "params": {
+        "bk": 16,
+        "bm": 64,
+        "bn": 32,
+        "tm": 4,
+        "tn": 2
+      },
+      "median_ns": 345160.0,
+      "default_params": {
+        "bk": 16,
+        "bm": 64,
+        "bn": 64,
+        "tm": 4,
+        "tn": 4
+      },
+      "default_median_ns": 431000.0,
+      "speedup_vs_default": 1.2486962568084368,
+      "configs_tried": 142,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "353602197fa6e0479b2cb4e9cf8d8ba0097a5236df1b06b317cbcfa2609edbcd",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796768159
+    },
+    {
+      "kernel_id": "gemm",
+      "variant": "scalar",
+      "dtype": "f16w_f32acc",
+      "subgroup_size": null,
+      "shape": {
+        "m": 512,
+        "n": 512,
+        "k": 2048
+      },
+      "shape_bucket": "m512_n512_k2048",
+      "tensor": "attn_k / attn_v",
+      "params": {
+        "bk": 16,
+        "bm": 128,
+        "bn": 64,
+        "tm": 4,
+        "tn": 4
+      },
+      "median_ns": 782280.0,
+      "default_params": {
+        "bk": 16,
+        "bm": 64,
+        "bn": 64,
+        "tm": 4,
+        "tn": 4
+      },
+      "default_median_ns": 1421840.0,
+      "speedup_vs_default": 1.8175589303062842,
+      "configs_tried": 142,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "353602197fa6e0479b2cb4e9cf8d8ba0097a5236df1b06b317cbcfa2609edbcd",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767968
+    },
+    {
+      "kernel_id": "gemm",
+      "variant": "scalar",
+      "dtype": "f16w_f32acc",
+      "subgroup_size": null,
+      "shape": {
+        "m": 512,
+        "n": 768,
+        "k": 2048
+      },
+      "shape_bucket": "m512_n768_k2048",
+      "tensor": "ffn_gate/up expert",
+      "params": {
+        "bk": 16,
+        "bm": 128,
+        "bn": 128,
+        "tm": 8,
+        "tn": 8
+      },
+      "median_ns": 1035720.0,
+      "default_params": {
+        "bk": 16,
+        "bm": 64,
+        "bn": 64,
+        "tm": 4,
+        "tn": 4
+      },
+      "default_median_ns": 2131600.0,
+      "speedup_vs_default": 2.0580851967713283,
+      "configs_tried": 142,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "353602197fa6e0479b2cb4e9cf8d8ba0097a5236df1b06b317cbcfa2609edbcd",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796768191
+    },
+    {
+      "kernel_id": "gemm",
+      "variant": "scalar",
+      "dtype": "f16w_f32acc",
+      "subgroup_size": null,
+      "shape": {
+        "m": 512,
+        "n": 2048,
+        "k": 768
+      },
+      "shape_bucket": "m512_n2048_k768",
+      "tensor": "ffn_down expert",
+      "params": {
+        "bk": 8,
+        "bm": 128,
+        "bn": 64,
+        "tm": 4,
+        "tn": 4
+      },
+      "median_ns": 966080.0,
+      "default_params": {
+        "bk": 16,
+        "bm": 64,
+        "bn": 64,
+        "tm": 4,
+        "tn": 4
+      },
+      "default_median_ns": 1759120.0,
+      "speedup_vs_default": 1.8208843988075523,
+      "configs_tried": 142,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "353602197fa6e0479b2cb4e9cf8d8ba0097a5236df1b06b317cbcfa2609edbcd",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796768223
+    },
+    {
+      "kernel_id": "gemm",
+      "variant": "scalar",
+      "dtype": "f16w_f32acc",
+      "subgroup_size": null,
+      "shape": {
+        "m": 512,
+        "n": 2048,
+        "k": 4096
+      },
+      "shape_bucket": "m512_n2048_k4096",
+      "tensor": "attn_output",
+      "params": {
+        "bk": 16,
+        "bm": 128,
+        "bn": 64,
+        "tm": 4,
+        "tn": 4
+      },
+      "median_ns": 5814240.0,
+      "default_params": {
+        "bk": 16,
+        "bm": 64,
+        "bn": 64,
+        "tm": 4,
+        "tn": 4
+      },
+      "default_median_ns": 12272920.0,
+      "speedup_vs_default": 2.1108382178926224,
+      "configs_tried": 142,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "353602197fa6e0479b2cb4e9cf8d8ba0097a5236df1b06b317cbcfa2609edbcd",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796768148
+    },
+    {
+      "kernel_id": "gemm",
+      "variant": "scalar",
+      "dtype": "f16w_f32acc",
+      "subgroup_size": null,
+      "shape": {
+        "m": 512,
+        "n": 4096,
+        "k": 2048
+      },
+      "shape_bucket": "m512_n4096_k2048",
+      "tensor": "attn_q",
+      "params": {
+        "bk": 8,
+        "bm": 128,
+        "bn": 64,
+        "tm": 4,
+        "tn": 4
+      },
+      "median_ns": 5394280.0,
+      "default_params": {
+        "bk": 16,
+        "bm": 64,
+        "bn": 64,
+        "tm": 4,
+        "tn": 4
+      },
+      "default_median_ns": 11356520.0,
+      "speedup_vs_default": 2.1052893064505365,
+      "configs_tried": 142,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "353602197fa6e0479b2cb4e9cf8d8ba0097a5236df1b06b317cbcfa2609edbcd",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767944
+    },
+    {
+      "kernel_id": "gemm",
+      "variant": "scalar",
+      "dtype": "f32w_f32acc",
+      "subgroup_size": null,
+      "shape": {
+        "m": 512,
+        "n": 128,
+        "k": 2048
+      },
+      "shape_bucket": "m512_n128_k2048",
+      "tensor": "ffn_gate_inp (router)",
+      "params": {
+        "bk": 8,
+        "bm": 64,
+        "bn": 32,
+        "tm": 2,
+        "tn": 4
+      },
+      "median_ns": 355000.0,
+      "default_params": {
+        "bk": 16,
+        "bm": 64,
+        "bn": 64,
+        "tm": 4,
+        "tn": 4
+      },
+      "default_median_ns": 466120.0,
+      "speedup_vs_default": 1.3130140845070422,
+      "configs_tried": 142,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "64cd0ae303d390638d17af45f2b368a03a864723137e97f4b33c3d1f2d9621ee",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796768682
+    },
+    {
+      "kernel_id": "gemm",
+      "variant": "scalar",
+      "dtype": "f32w_f32acc",
+      "subgroup_size": null,
+      "shape": {
+        "m": 512,
+        "n": 512,
+        "k": 2048
+      },
+      "shape_bucket": "m512_n512_k2048",
+      "tensor": "attn_k / attn_v",
+      "params": {
+        "bk": 16,
+        "bm": 128,
+        "bn": 64,
+        "tm": 4,
+        "tn": 4
+      },
+      "median_ns": 852880.0,
+      "default_params": {
+        "bk": 16,
+        "bm": 64,
+        "bn": 64,
+        "tm": 4,
+        "tn": 4
+      },
+      "default_median_ns": 1456120.0,
+      "speedup_vs_default": 1.7072976268642717,
+      "configs_tried": 142,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "64cd0ae303d390638d17af45f2b368a03a864723137e97f4b33c3d1f2d9621ee",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796768454
+    },
+    {
+      "kernel_id": "gemm",
+      "variant": "scalar",
+      "dtype": "f32w_f32acc",
+      "subgroup_size": null,
+      "shape": {
+        "m": 512,
+        "n": 768,
+        "k": 2048
+      },
+      "shape_bucket": "m512_n768_k2048",
+      "tensor": "ffn_gate/up expert",
+      "params": {
+        "bk": 16,
+        "bm": 128,
+        "bn": 128,
+        "tm": 8,
+        "tn": 8
+      },
+      "median_ns": 1159360.0,
+      "default_params": {
+        "bk": 16,
+        "bm": 64,
+        "bn": 64,
+        "tm": 4,
+        "tn": 4
+      },
+      "default_median_ns": 2307400.0,
+      "speedup_vs_default": 1.9902359922715982,
+      "configs_tried": 142,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "64cd0ae303d390638d17af45f2b368a03a864723137e97f4b33c3d1f2d9621ee",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796768716
+    },
+    {
+      "kernel_id": "gemm",
+      "variant": "scalar",
+      "dtype": "f32w_f32acc",
+      "subgroup_size": null,
+      "shape": {
+        "m": 512,
+        "n": 2048,
+        "k": 768
+      },
+      "shape_bucket": "m512_n2048_k768",
+      "tensor": "ffn_down expert",
+      "params": {
+        "bk": 16,
+        "bm": 128,
+        "bn": 64,
+        "tm": 4,
+        "tn": 4
+      },
+      "median_ns": 1102440.0,
+      "default_params": {
+        "bk": 16,
+        "bm": 64,
+        "bn": 64,
+        "tm": 4,
+        "tn": 4
+      },
+      "default_median_ns": 1968520.0,
+      "speedup_vs_default": 1.7856028445992527,
+      "configs_tried": 142,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "64cd0ae303d390638d17af45f2b368a03a864723137e97f4b33c3d1f2d9621ee",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796768753
+    },
+    {
+      "kernel_id": "gemm",
+      "variant": "scalar",
+      "dtype": "f32w_f32acc",
+      "subgroup_size": null,
+      "shape": {
+        "m": 512,
+        "n": 2048,
+        "k": 4096
+      },
+      "shape_bucket": "m512_n2048_k4096",
+      "tensor": "attn_output",
+      "params": {
+        "bk": 16,
+        "bm": 128,
+        "bn": 64,
+        "tm": 4,
+        "tn": 4
+      },
+      "median_ns": 6382360.0,
+      "default_params": {
+        "bk": 16,
+        "bm": 64,
+        "bn": 64,
+        "tm": 4,
+        "tn": 4
+      },
+      "default_median_ns": 12393960.0,
+      "speedup_vs_default": 1.941908635677085,
+      "configs_tried": 142,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "64cd0ae303d390638d17af45f2b368a03a864723137e97f4b33c3d1f2d9621ee",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796768669
+    },
+    {
+      "kernel_id": "gemm",
+      "variant": "scalar",
+      "dtype": "f32w_f32acc",
+      "subgroup_size": null,
+      "shape": {
+        "m": 512,
+        "n": 4096,
+        "k": 2048
+      },
+      "shape_bucket": "m512_n4096_k2048",
+      "tensor": "attn_q",
+      "params": {
+        "bk": 16,
+        "bm": 128,
+        "bn": 64,
+        "tm": 4,
+        "tn": 4
+      },
+      "median_ns": 5658960.0,
+      "default_params": {
+        "bk": 16,
+        "bm": 64,
+        "bn": 64,
+        "tm": 4,
+        "tn": 4
+      },
+      "default_median_ns": 11274040.0,
+      "speedup_vs_default": 1.9922459250462983,
+      "configs_tried": 142,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "64cd0ae303d390638d17af45f2b368a03a864723137e97f4b33c3d1f2d9621ee",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796768428
+    },
+    {
+      "kernel_id": "gemv",
+      "variant": "scalar",
+      "dtype": "f16w_f32acc",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 128,
+        "k": 2048
+      },
+      "shape_bucket": "m1_n128_k2048",
+      "tensor": "ffn_gate_inp (router)",
+      "params": {
+        "rows": 1,
+        "wg_size": 128
+      },
+      "median_ns": 10160.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 14960.0,
+      "speedup_vs_default": 1.4724409448818898,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "2314efef295af085b3fc45e2e0d880c6f3a534b20430b3a125c097542fc6de5e",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767682
+    },
+    {
+      "kernel_id": "gemv",
+      "variant": "scalar",
+      "dtype": "f16w_f32acc",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 512,
+        "k": 2048
+      },
+      "shape_bucket": "m1_n512_k2048",
+      "tensor": "attn_k / attn_v",
+      "params": {
+        "rows": 2,
+        "wg_size": 512
+      },
+      "median_ns": 34680.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 39200.0,
+      "speedup_vs_default": 1.130334486735871,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "2314efef295af085b3fc45e2e0d880c6f3a534b20430b3a125c097542fc6de5e",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767680
+    },
+    {
+      "kernel_id": "gemv",
+      "variant": "scalar",
+      "dtype": "f16w_f32acc",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 768,
+        "k": 2048
+      },
+      "shape_bucket": "m1_n768_k2048",
+      "tensor": "ffn_gate/up expert",
+      "params": {
+        "rows": 1,
+        "wg_size": 512
+      },
+      "median_ns": 44880.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 51040.0,
+      "speedup_vs_default": 1.1372549019607843,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "2314efef295af085b3fc45e2e0d880c6f3a534b20430b3a125c097542fc6de5e",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767682
+    },
+    {
+      "kernel_id": "gemv",
+      "variant": "scalar",
+      "dtype": "f16w_f32acc",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 2048,
+        "k": 768
+      },
+      "shape_bucket": "m1_n2048_k768",
+      "tensor": "ffn_down expert",
+      "params": {
+        "rows": 1,
+        "wg_size": 128
+      },
+      "median_ns": 36960.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 49240.0,
+      "speedup_vs_default": 1.3322510822510822,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "2314efef295af085b3fc45e2e0d880c6f3a534b20430b3a125c097542fc6de5e",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767683
+    },
+    {
+      "kernel_id": "gemv",
+      "variant": "scalar",
+      "dtype": "f16w_f32acc",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 2048,
+        "k": 4096
+      },
+      "shape_bucket": "m1_n2048_k4096",
+      "tensor": "attn_output",
+      "params": {
+        "rows": 1,
+        "wg_size": 512
+      },
+      "median_ns": 202560.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 211680.0,
+      "speedup_vs_default": 1.0450236966824644,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "2314efef295af085b3fc45e2e0d880c6f3a534b20430b3a125c097542fc6de5e",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767681
+    },
+    {
+      "kernel_id": "gemv",
+      "variant": "scalar",
+      "dtype": "f16w_f32acc",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 4096,
+        "k": 2048
+      },
+      "shape_bucket": "m1_n4096_k2048",
+      "tensor": "attn_q",
+      "params": {
+        "rows": 1,
+        "wg_size": 512
+      },
+      "median_ns": 196240.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 208320.0,
+      "speedup_vs_default": 1.0615572768039137,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "2314efef295af085b3fc45e2e0d880c6f3a534b20430b3a125c097542fc6de5e",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767680
+    },
+    {
+      "kernel_id": "gemv",
+      "variant": "scalar",
+      "dtype": "f16w_f32acc",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 151936,
+        "k": 2048
+      },
+      "shape_bucket": "m1_n151936_k2048",
+      "tensor": "output (lm_head)",
+      "params": {
+        "rows": 1,
+        "wg_size": 512
+      },
+      "median_ns": 7035560.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 8227560.0,
+      "speedup_vs_default": 1.169425035107369,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "2314efef295af085b3fc45e2e0d880c6f3a534b20430b3a125c097542fc6de5e",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767705
+    },
+    {
+      "kernel_id": "gemv",
+      "variant": "scalar",
+      "dtype": "f32w_f32acc",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 128,
+        "k": 2048
+      },
+      "shape_bucket": "m1_n128_k2048",
+      "tensor": "ffn_gate_inp (router)",
+      "params": {
+        "rows": 1,
+        "wg_size": 128
+      },
+      "median_ns": 13160.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 16440.0,
+      "speedup_vs_default": 1.249240121580547,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "c22aeac1471da5c77655f56cdd885d800696dd3d7a03a090b815d2fa36bcb214",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767709
+    },
+    {
+      "kernel_id": "gemv",
+      "variant": "scalar",
+      "dtype": "f32w_f32acc",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 512,
+        "k": 2048
+      },
+      "shape_bucket": "m1_n512_k2048",
+      "tensor": "attn_k / attn_v",
+      "params": {
+        "rows": 1,
+        "wg_size": 64
+      },
+      "median_ns": 48360.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 51800.0,
+      "speedup_vs_default": 1.0711331679073615,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "c22aeac1471da5c77655f56cdd885d800696dd3d7a03a090b815d2fa36bcb214",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767707
+    },
+    {
+      "kernel_id": "gemv",
+      "variant": "scalar",
+      "dtype": "f32w_f32acc",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 768,
+        "k": 2048
+      },
+      "shape_bucket": "m1_n768_k2048",
+      "tensor": "ffn_gate/up expert",
+      "params": {
+        "rows": 1,
+        "wg_size": 512
+      },
+      "median_ns": 70280.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 85160.0,
+      "speedup_vs_default": 1.21172453044963,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "c22aeac1471da5c77655f56cdd885d800696dd3d7a03a090b815d2fa36bcb214",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767709
+    },
+    {
+      "kernel_id": "gemv",
+      "variant": "scalar",
+      "dtype": "f32w_f32acc",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 2048,
+        "k": 768
+      },
+      "shape_bucket": "m1_n2048_k768",
+      "tensor": "ffn_down expert",
+      "params": {
+        "rows": 1,
+        "wg_size": 256
+      },
+      "median_ns": 68680.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 76760.0,
+      "speedup_vs_default": 1.1176470588235294,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "c22aeac1471da5c77655f56cdd885d800696dd3d7a03a090b815d2fa36bcb214",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767710
+    },
+    {
+      "kernel_id": "gemv",
+      "variant": "scalar",
+      "dtype": "f32w_f32acc",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 2048,
+        "k": 4096
+      },
+      "shape_bucket": "m1_n2048_k4096",
+      "tensor": "attn_output",
+      "params": {
+        "rows": 1,
+        "wg_size": 32
+      },
+      "median_ns": 378560.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 384560.0,
+      "speedup_vs_default": 1.0158495350803043,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "c22aeac1471da5c77655f56cdd885d800696dd3d7a03a090b815d2fa36bcb214",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767708
+    },
+    {
+      "kernel_id": "gemv",
+      "variant": "scalar",
+      "dtype": "f32w_f32acc",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 4096,
+        "k": 2048
+      },
+      "shape_bucket": "m1_n4096_k2048",
+      "tensor": "attn_q",
+      "params": {
+        "rows": 1,
+        "wg_size": 512
+      },
+      "median_ns": 367400.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 429160.0,
+      "speedup_vs_default": 1.168100163309744,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "c22aeac1471da5c77655f56cdd885d800696dd3d7a03a090b815d2fa36bcb214",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767707
+    },
+    {
+      "kernel_id": "gemv",
+      "variant": "scalar",
+      "dtype": "f32w_f32acc",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 151936,
+        "k": 2048
+      },
+      "shape_bucket": "m1_n151936_k2048",
+      "tensor": "output (lm_head)",
+      "params": {
+        "rows": 4,
+        "wg_size": 512
+      },
+      "median_ns": 13868920.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 16550880.0,
+      "speedup_vs_default": 1.1933791528107451,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "c22aeac1471da5c77655f56cdd885d800696dd3d7a03a090b815d2fa36bcb214",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767748
+    },
+    {
+      "kernel_id": "gemv_q",
+      "variant": "scalar",
+      "dtype": "f32",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 128,
+        "k": 2048
+      },
+      "shape_bucket": "m1_n128_k2048",
+      "tensor": "30b router",
+      "params": {
+        "rows": 1,
+        "wg_size": 512
+      },
+      "median_ns": 13160.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 16680.0,
+      "speedup_vs_default": 1.2674772036474165,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "a5481d1f3be2ca3da9f2e208c18650a6eeafe3795edb2ec126d9527fb8ac24a6",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767608
+    },
+    {
+      "kernel_id": "gemv_q",
+      "variant": "scalar",
+      "dtype": "q4k",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 512,
+        "k": 2048
+      },
+      "shape_bucket": "m1_n512_k2048",
+      "tensor": "30b attn_v",
+      "params": {
+        "rows": 4,
+        "wg_size": 128
+      },
+      "median_ns": 11800.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 12440.0,
+      "speedup_vs_default": 1.0542372881355933,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767607
+    },
+    {
+      "kernel_id": "gemv_q",
+      "variant": "scalar",
+      "dtype": "q4k",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 768,
+        "k": 2048
+      },
+      "shape_bucket": "m1_n768_k2048",
+      "tensor": "30b expert gate/up",
+      "params": {
+        "rows": 4,
+        "wg_size": 256
+      },
+      "median_ns": 13920.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 16240.0,
+      "speedup_vs_default": 1.1666666666666667,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767609
+    },
+    {
+      "kernel_id": "gemv_q",
+      "variant": "scalar",
+      "dtype": "q4k",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 1024,
+        "k": 4096
+      },
+      "shape_bucket": "m1_n1024_k4096",
+      "tensor": "8b attn_v",
+      "params": {
+        "rows": 8,
+        "wg_size": 128
+      },
+      "median_ns": 35760.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 37400.0,
+      "speedup_vs_default": 1.04586129753915,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767632
+    },
+    {
+      "kernel_id": "gemv_q",
+      "variant": "scalar",
+      "dtype": "q4k",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 1536,
+        "k": 2048
+      },
+      "shape_bucket": "m1_n1536_k2048",
+      "tensor": "30b expert gate+up fused",
+      "params": {
+        "rows": 4,
+        "wg_size": 256
+      },
+      "median_ns": 25600.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 29720.0,
+      "speedup_vs_default": 1.1609375,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767609
+    },
+    {
+      "kernel_id": "gemv_q",
+      "variant": "scalar",
+      "dtype": "q4k",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 2048,
+        "k": 768
+      },
+      "shape_bucket": "m1_n2048_k768",
+      "tensor": "30b expert down",
+      "params": {
+        "rows": 8,
+        "wg_size": 256
+      },
+      "median_ns": 17520.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 37240.0,
+      "speedup_vs_default": 2.125570776255708,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767610
+    },
+    {
+      "kernel_id": "gemv_q",
+      "variant": "scalar",
+      "dtype": "q4k",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 2048,
+        "k": 4096
+      },
+      "shape_bucket": "m1_n2048_k4096",
+      "tensor": "30b attn_output",
+      "params": {
+        "rows": 4,
+        "wg_size": 128
+      },
+      "median_ns": 62640.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 68720.0,
+      "speedup_vs_default": 1.0970625798212006,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767607
+    },
+    {
+      "kernel_id": "gemv_q",
+      "variant": "scalar",
+      "dtype": "q4k",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 4096,
+        "k": 2048
+      },
+      "shape_bucket": "m1_n4096_k2048",
+      "tensor": "30b attn_q",
+      "params": {
+        "rows": 4,
+        "wg_size": 256
+      },
+      "median_ns": 61240.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 78560.0,
+      "speedup_vs_default": 1.2828216851730896,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767605
+    },
+    {
+      "kernel_id": "gemv_q",
+      "variant": "scalar",
+      "dtype": "q4k",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 4096,
+        "k": 4096
+      },
+      "shape_bucket": "m1_n4096_k4096",
+      "tensor": "8b attn_q/output",
+      "params": {
+        "rows": 4,
+        "wg_size": 128
+      },
+      "median_ns": 118960.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 130920.0,
+      "speedup_vs_default": 1.1005379959650303,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767631
+    },
+    {
+      "kernel_id": "gemv_q",
+      "variant": "scalar",
+      "dtype": "q4k",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 4096,
+        "k": 12288
+      },
+      "shape_bucket": "m1_n4096_k12288",
+      "tensor": "8b ffn_down",
+      "params": {
+        "rows": 8,
+        "wg_size": 128
+      },
+      "median_ns": 352960.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 398720.0,
+      "speedup_vs_default": 1.129646418857661,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767643
+    },
+    {
+      "kernel_id": "gemv_q",
+      "variant": "scalar",
+      "dtype": "q4k",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 12288,
+        "k": 4096
+      },
+      "shape_bucket": "m1_n12288_k4096",
+      "tensor": "8b ffn_gate/up",
+      "params": {
+        "rows": 8,
+        "wg_size": 128
+      },
+      "median_ns": 339760.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 380920.0,
+      "speedup_vs_default": 1.1211443371791854,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767634
+    },
+    {
+      "kernel_id": "gemv_q",
+      "variant": "scalar",
+      "dtype": "q4k",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 24576,
+        "k": 4096
+      },
+      "shape_bucket": "m1_n24576_k4096",
+      "tensor": "8b ffn_gate+up fused",
+      "params": {
+        "rows": 8,
+        "wg_size": 128
+      },
+      "median_ns": 745840.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 822760.0,
+      "speedup_vs_default": 1.1031320390432264,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "2fa80c07a2a4c4cb1d99bd310457d94f01f1086385b4da70e203e9d2b4f30834",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767637
+    },
+    {
+      "kernel_id": "gemv_q",
+      "variant": "scalar",
+      "dtype": "q6k",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 512,
+        "k": 2048
+      },
+      "shape_bucket": "m1_n512_k2048",
+      "tensor": "30b attn_v",
+      "params": {
+        "rows": 1,
+        "wg_size": 512
+      },
+      "median_ns": 16240.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 19120.0,
+      "speedup_vs_default": 1.1773399014778325,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "22cfb6d4ac619b8d6c09424e91acdb1f4cab7f3a7968b42747e423ee7f72ee19",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767607
+    },
+    {
+      "kernel_id": "gemv_q",
+      "variant": "scalar",
+      "dtype": "q6k",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 1024,
+        "k": 4096
+      },
+      "shape_bucket": "m1_n1024_k4096",
+      "tensor": "8b attn_v",
+      "params": {
+        "rows": 2,
+        "wg_size": 512
+      },
+      "median_ns": 56480.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 62160.0,
+      "speedup_vs_default": 1.1005665722379603,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "22cfb6d4ac619b8d6c09424e91acdb1f4cab7f3a7968b42747e423ee7f72ee19",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767632
+    },
+    {
+      "kernel_id": "gemv_q",
+      "variant": "scalar",
+      "dtype": "q6k",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 2048,
+        "k": 768
+      },
+      "shape_bucket": "m1_n2048_k768",
+      "tensor": "30b expert down",
+      "params": {
+        "rows": 2,
+        "wg_size": 256
+      },
+      "median_ns": 22200.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 25360.0,
+      "speedup_vs_default": 1.1423423423423424,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "22cfb6d4ac619b8d6c09424e91acdb1f4cab7f3a7968b42747e423ee7f72ee19",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767610
+    },
+    {
+      "kernel_id": "gemv_q",
+      "variant": "scalar",
+      "dtype": "q6k",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 4096,
+        "k": 12288
+      },
+      "shape_bucket": "m1_n4096_k12288",
+      "tensor": "8b ffn_down",
+      "params": {
+        "rows": 4,
+        "wg_size": 256
+      },
+      "median_ns": 867560.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 968640.0,
+      "speedup_vs_default": 1.1165106736133523,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "22cfb6d4ac619b8d6c09424e91acdb1f4cab7f3a7968b42747e423ee7f72ee19",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767641
+    },
+    {
+      "kernel_id": "gemv_q",
+      "variant": "scalar",
+      "dtype": "q6k",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 151936,
+        "k": 2048
+      },
+      "shape_bucket": "m1_n151936_k2048",
+      "tensor": "30b lm_head",
+      "params": {
+        "rows": 4,
+        "wg_size": 256
+      },
+      "median_ns": 3434360.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 3943080.0,
+      "speedup_vs_default": 1.1481265796247335,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "22cfb6d4ac619b8d6c09424e91acdb1f4cab7f3a7968b42747e423ee7f72ee19",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767630
+    },
+    {
+      "kernel_id": "gemv_q",
+      "variant": "scalar",
+      "dtype": "q6k",
+      "subgroup_size": 32,
+      "shape": {
+        "m": 1,
+        "n": 151936,
+        "k": 4096
+      },
+      "shape_bucket": "m1_n151936_k4096",
+      "tensor": "8b lm_head",
+      "params": {
+        "rows": 8,
+        "wg_size": 256
+      },
+      "median_ns": 6950840.0,
+      "default_params": {
+        "rows": 2,
+        "wg_size": 128
+      },
+      "default_median_ns": 8590640.0,
+      "speedup_vs_default": 1.2359139327045365,
+      "configs_tried": 20,
+      "configs_failed": 0,
+      "grid": "small",
+      "warmup": 10,
+      "runs": 100,
+      "spv_hash": "22cfb6d4ac619b8d6c09424e91acdb1f4cab7f3a7968b42747e423ee7f72ee19",
+      "fingerprint": "1002:1681:0080014b",
+      "created_unix": 1796767679
+    }
+  ]
+}

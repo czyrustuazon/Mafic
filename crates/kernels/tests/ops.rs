@@ -144,12 +144,23 @@ fn get_rows_and_dequant() {
             let blocks = (rows * k / QK) as u32;
             let outh = upload(&ctx, &sub, &vec![0xFFu8; rows * k * 2]).unwrap();
             run(&ctx, |rec, ar| ops.dequant_f16(rec, ar, q, w.whole(), outh.whole(), blocks));
-            let got: Vec<f32> = bytemuck::cast_slice::<u8, u16>(&sub.download(&outh).unwrap())
-                .iter()
-                .map(|&h| f16_to_f32(h))
-                .collect();
-            let want: Vec<f64> = wf.iter().map(|&v| f16_to_f32(f32_to_f16(v)) as f64).collect();
-            assert_close(&got, &want, 0.0, 1e-6, &format!("dequant_f16 {}", q.label()));
+            // The shader rounds to nearest even itself (f16_round.glsl: AMD's packHalf2x16
+            // truncates), but its f32 decode can differ from the CPU's in the last bit, which
+            // flips a near-tie: allow one f16 ulp.
+            let got = bytemuck::cast_slice::<u8, u16>(&sub.download(&outh).unwrap()).to_vec();
+            assert_eq!(got.len(), wf.len(), "dequant_f16 {}: length", q.label());
+            for (i, (&g, &v)) in got.iter().zip(&wf).enumerate() {
+                let w = f32_to_f16(v);
+                // Same sign, magnitude bits at most one apart (±0 compare equal).
+                let ulps = if (g | w) & 0x7FFF == 0 { 0 } else if (g ^ w) & 0x8000 != 0 { u16::MAX } else { g.abs_diff(w) };
+                assert!(
+                    f16_to_f32(g).is_finite() && ulps <= 1,
+                    "dequant_f16 {}[{i}]: gpu {} vs cpu {} ({ulps} f16 ulps)",
+                    q.label(),
+                    f16_to_f32(g),
+                    f16_to_f32(w)
+                );
+            }
         }
     }
 }

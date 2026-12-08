@@ -69,10 +69,10 @@ void main() {
             q[src + i + half_dim] = rb;
         } else {
             const uint dst = ((kvbase[t] + p) * n_kv_heads + kh) * head_dim;
-            kc[dst + i] = KV_T(ra);
-            kc[dst + i + half_dim] = KV_T(rb);
-            vc[dst + i] = KV_T(v[src + i]);
-            vc[dst + i + half_dim] = KV_T(v[src + i + half_dim]);
+            kc[dst + i] = KV_ST(ra);
+            kc[dst + i + half_dim] = KV_ST(rb);
+            vc[dst + i] = KV_ST(v[src + i]);
+            vc[dst + i + half_dim] = KV_ST(v[src + i + half_dim]);
         }
     }
 }

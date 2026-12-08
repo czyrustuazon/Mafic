@@ -7,6 +7,16 @@
 
 **State.** Everything is committed on `main`, including the project-wide rename to **Mafic** (binaries `mafic-*`, env vars `MAFIC_*`, done by a parallel session on 2026-12-08) and the int8 MoE GEMV. Tests are green (30 test binaries), 30B tensor-core parity passes 3/3, batched verify is in the usual near-tie range. Commits are GPG-signed; signing works non-interactively from Claude's shell, but pushing does not (SSH key refused), so the user pushes. The 4090 repro band predates the int8 GEMV: 30b-16g decode now reads ~1.12–1.19× of it, so re-record it on a quiet session (today's session ran prefill ~9% under the band with either path).
 
+**M16 on the 680M, first run (2026-12-08, mini PC session).** `cargo test` failed in `mafic-kernels --test ops`. Fixed (uncommitted):
+- **AMD truncates f32 → f16.** `packHalf2x16` and `f16vec2(...)` round toward zero on the AMD driver (all 12,594 q4k dequant mismatches pointed toward zero); Vulkan leaves this rounding to the implementation. The bias put the tensor-core GEMM ~1% off. New `shaders/f16_round.glsl` (`f16_rne`) rounds to nearest even first, so conversions give the same bits on every vendor. It is applied in `dequant_f16`, `gemm_qcm` A/B staging and the f16 KV writes (`KV_ST` in `kv_type.glsl`).
+- **q6k GEMV, NCOL = 1 vs NCOL > 1, differed by a few ulps on AMD** (the compiler rewrote the decode differently per pipeline). The q6k `dq` in `quant.glsl` is now `precise`.
+- **680M autotune done:** `profiles/autotune/amd-radeon-tm-graphics-1681.json`, 44 rows from `--kernel all --grid small` (19 min). GEMV gains over the defaults are 1.02–1.47× (q4k expert down 2.13×). Scalar GEMM gains are 1.25–2.11×, and 128×64 tiles win almost everywhere.
+- **Owed on the 4090:**
+  - Re-tune `gemv_q_q6k` (its 6 rows in `nvidia-geforce-rtx-4090-2684.json` went stale with the `precise` change): `mafic-tune --kernel gemv_q --grid full`. The other 38 rows still match.
+  - Measure prefill and decode against the bands: `f16_rne` adds a few integer ops per staged value in `gemm_qcm`.
+  - Re-run parity.
+- **Open: intermittent `STATUS_STACK_BUFFER_OVERRUN` in the `ops` test binary on the 680M**, only with parallel tests (1–7 / 25 runs; `--test-threads=1` 0 / 25). No message, no TDR. Not caused by vulkan-1.dll unload, concurrent device create/destroy, concurrent pipeline compiles, or OOB buffer writes (`robustBufferAccess` still crashes); each tried and reverted. Needs a crash dump: WER LocalDumps (admin) or `procdump -e`.
+
 **Today (2026-12-08).**
 - **Done.**
   - Commit hygiene: history checked, no `Co-Authored-By` or AI attribution in any commit. A `commit-msg` hook in this clone (`.git/hooks`, not versioned) rejects such trailers; the user's Claude settings block them too.

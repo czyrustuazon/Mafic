@@ -5,7 +5,10 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define KV_T float16_t
 #define KV_T4 f16vec4
+#include "f16_round.glsl"
+#define KV_ST(x) float16_t(f16_rne(x))
 #else
 #define KV_T float
 #define KV_T4 vec4
+#define KV_ST(x) (x)
 #endif
