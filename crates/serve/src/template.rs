@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use minijinja::{Environment, Error, ErrorKind, Value};
 use serde_json::Value as Json;
 
-use vulkan_llm_gguf::GgufFile;
+use mafic_gguf::GgufFile;
 
 pub struct ChatTemplate {
     env: Environment<'static>,
@@ -22,13 +22,13 @@ const CHATML: &str = "{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.con
 
 impl ChatTemplate {
     pub fn from_gguf(g: &GgufFile) -> Result<Self> {
-        let src = g.get("tokenizer.chat_template").and_then(vulkan_llm_gguf::Value::as_str);
+        let src = g.get("tokenizer.chat_template").and_then(mafic_gguf::Value::as_str);
         if src.is_none() {
             log::warn!("GGUF has no tokenizer.chat_template; using ChatML");
         }
         let token = |key: &str| -> String {
-            let id = g.get(key).and_then(vulkan_llm_gguf::Value::as_u64);
-            let toks = g.get("tokenizer.ggml.tokens").and_then(vulkan_llm_gguf::Value::as_array);
+            let id = g.get(key).and_then(mafic_gguf::Value::as_u64);
+            let toks = g.get("tokenizer.ggml.tokens").and_then(mafic_gguf::Value::as_array);
             match (id, toks) {
                 (Some(i), Some(t)) => t.get(i as usize).and_then(|v| v.as_str()).unwrap_or("").to_owned(),
                 _ => String::new(),
@@ -133,11 +133,11 @@ mod tests {
         assert!(t.render(&[json!({"role": "user", "content": "x"})], &Default::default()).is_err());
     }
 
-    /// Render the real templates when the models are present (set VULKAN_LLM_TEST_GGUF to a
+    /// Render the real templates when the models are present (set MAFIC_TEST_GGUF to a
     /// `;`-separated list of GGUF paths).
     #[test]
     fn gguf_templates_render() {
-        let Ok(paths) = std::env::var("VULKAN_LLM_TEST_GGUF") else { return };
+        let Ok(paths) = std::env::var("MAFIC_TEST_GGUF") else { return };
         for p in paths.split(';').filter(|p| !p.is_empty()) {
             let g = GgufFile::open(p).unwrap();
             let t = ChatTemplate::from_gguf(&g).unwrap();

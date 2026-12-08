@@ -1,6 +1,6 @@
 //! M4a autotune CLI.
 //!
-//! `vulkan-llm-tune [--kernel gemv|gemm|gemv_q|all] [--grid small|full] [--wtype f16|f32|all]
+//! `mafic-tune [--kernel gemv|gemm|gemv_q|all] [--grid small|full] [--wtype f16|f32|all]
 //!   [--m 512] [--shapes <substring>] [--skip-lm-head] [--warmup N] [--runs N]
 //!   [--out <path>] [--dry-run]`
 //!
@@ -11,12 +11,12 @@ use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use vulkan_llm_kernels::shapes::{PREFILL_M, QUANT_GEMV_SHAPES, QWEN3_30B_A3B};
-use vulkan_llm_kernels::{Timing, WeightType};
-use vulkan_llm_runtime::{validation_issue_count, DeviceContext, Submitter};
-use vulkan_llm_tune::db::{DeviceInfo, ProfileDb};
-use vulkan_llm_tune::grid::{gemm_grid, gemv_grid, Grid, Limits};
-use vulkan_llm_tune::{tune_gemm, tune_gemv, tune_gemv_q, Outcome, SweepSettings};
+use mafic_kernels::shapes::{PREFILL_M, QUANT_GEMV_SHAPES, QWEN3_30B_A3B};
+use mafic_kernels::{Timing, WeightType};
+use mafic_runtime::{validation_issue_count, DeviceContext, Submitter};
+use mafic_tune::db::{DeviceInfo, ProfileDb};
+use mafic_tune::grid::{gemm_grid, gemv_grid, Grid, Limits};
+use mafic_tune::{tune_gemm, tune_gemv, tune_gemv_q, Outcome, SweepSettings};
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -65,7 +65,7 @@ fn main() -> Result<()> {
             "--dry-run" => dry_run = true,
             "-h" | "--help" => {
                 println!(
-                    "usage: vulkan-llm-tune [--kernel gemv|gemm|gemv_q|all] [--grid small|full] \
+                    "usage: mafic-tune [--kernel gemv|gemm|gemv_q|all] [--grid small|full] \
                      [--wtype f16|f32|all] [--m M] [--shapes <substr>] [--skip-lm-head] \
                      [--warmup N] [--runs N] [--out <path>] [--dry-run]"
                 );
@@ -99,7 +99,7 @@ fn main() -> Result<()> {
         .filter(|s| !(skip_lm_head && s.n > 100_000))
         .collect();
 
-    println!("vulkan-llm M4a autotune");
+    println!("mafic M4a autotune");
     println!("  device:  {} ({})", device.name, device.fingerprint);
     println!(
         "  grid:    {} (gemv {} configs, gemm {} configs), warm-up {}, timed {}",

@@ -2,7 +2,7 @@
 # Teacher-forced llama.cpp query: for each prompt line on stdin (JSON token-id array),
 # ask llama-server for 1 token with top-10 logprobs; emit one combined JSON
 # {"completion_probabilities":[...]} on stdout.
-# Usage: vulkan-llm-parity ... --tf-prompts cuda.json | parity/llama_tf.sh <port> > out.json
+# Usage: mafic-parity ... --tf-prompts cuda.json | parity/llama_tf.sh <port> > out.json
 port=${1:?port}
 printf '{"completion_probabilities":['
 first=1

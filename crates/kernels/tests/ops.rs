@@ -2,11 +2,11 @@
 //! Run with `--release` (the references are slow in debug).
 
 use anyhow::Result;
-use vulkan_llm_kernels::ops::{moe_group_words, rope_table, EMap, EPass, GemvConfigs, Ops, XIn, EMAP_COLD};
-use vulkan_llm_kernels::quant::{dequantize, f16_to_f32, f32_to_f16, random_weights, QType, QK};
-use vulkan_llm_kernels::reference::test_values;
-use vulkan_llm_kernels::GemvConfig;
-use vulkan_llm_runtime::{AsRange, DescriptorArena, DeviceBuffer, DeviceContext, Recorder, Submitter};
+use mafic_kernels::ops::{moe_group_words, rope_table, EMap, EPass, GemvConfigs, Ops, XIn, EMAP_COLD};
+use mafic_kernels::quant::{dequantize, f16_to_f32, f32_to_f16, random_weights, QType, QK};
+use mafic_kernels::reference::test_values;
+use mafic_kernels::GemvConfig;
+use mafic_runtime::{AsRange, DescriptorArena, DeviceBuffer, DeviceContext, Recorder, Submitter};
 
 struct Env {
     ctx: DeviceContext,
@@ -719,6 +719,65 @@ fn gemv_multi_column_matches_single() {
     }
 }
 
+/// Int8 MoE GEMV (quant_q8 + gemv_dot_grouped) vs the f32 per-slot GEMV: same routing,
+/// input modes and residency passes; x is rounded to int8 per 32 values, so the check is
+/// relative error of the whole output (≈ 0.5% expected), which any indexing bug would blow.
+#[test]
+fn gemv_dot_matches_f32() {
+    let Some(Env { ctx }) = env() else { return };
+    let sub = Submitter::new(&ctx).unwrap();
+    let ops = Ops::new(&ctx, GemvConfigs::default()).unwrap();
+    if !ops.has_gemv_dot() {
+        eprintln!("skipping: no accelerated int8 dot product");
+        return;
+    }
+    let (experts, n, tokens, top) = (5usize, 200usize, 13usize, 3usize);
+    let slots = tokens * top;
+    let map = [0u32, EMAP_COLD | 1, 1, EMAP_COLD, 2];
+    let (hot, cold) = ([0usize, 2, 4], [3usize, 1]);
+    // Skewed routing: expert 0 gets more than DOT_NCOL slots (several tiles).
+    let ids: Vec<u32> = (0..slots).map(|s| [0u32, 0, 2, 0, 3, 1, 0, 2, 4][(s * 5 + s / 4) % 9]).collect();
+    for k in [256usize, 768, 2048] {
+        let norm = test_values(k, 81);
+        let nb = upload_f32(&ctx, &sub, &norm).unwrap();
+        for q in [QType::Q4K, QType::Q6K] {
+            let wb = random_weights(q, experts * n, k, 82);
+            let per = wb.len() / experts;
+            let pick = |es: &[usize]| -> Vec<u8> { es.iter().flat_map(|&e| wb[e * per..(e + 1) * per].to_vec()).collect() };
+            let (w, pool, coldb) = (upload(&ctx, &sub, &wb).unwrap(), upload(&ctx, &sub, &pick(&hot)).unwrap(), upload(&ctx, &sub, &pick(&cold)).unwrap());
+            let (idb, mapb) = (upload_u32(&ctx, &sub, &ids).unwrap(), upload_u32(&ctx, &sub, &map).unwrap());
+            for (mode, xin) in [("plain", XIn::Plain), ("rmsnorm", XIn::RmsNorm { weight: nb.whole(), eps: 1e-6 }), ("swiglu", XIn::SwiGlu)] {
+                let width = if mode == "swiglu" { 2 * k } else { k };
+                let x_div = if mode == "swiglu" { 1 } else { top as u32 };
+                let xrows = slots / x_div as usize;
+                let xb = upload_f32(&ctx, &sub, &test_values(xrows * width, 83)).unwrap();
+                let qs = zeros(&ctx, &sub, xrows * k / 2).unwrap(); // q and residual planes
+                let ds = zeros(&ctx, &sub, xrows * k / 16).unwrap();
+                let grp = upload_u32(&ctx, &sub, &vec![u32::MAX; moe_group_words(slots as u32, experts as u32) as usize]).unwrap();
+                let (want, got) = (zeros(&ctx, &sub, slots * n).unwrap(), zeros(&ctx, &sub, slots * n).unwrap());
+                run(&ctx, |rec, ar| {
+                    ops.gemv_mapped(rec, ar, q, w.whole(), xb.whole(), xin, want.whole(), Some(idb.whole()), None, n as u32, k as u32, slots as u32, x_div, false)?;
+                    ops.quant_q8(rec, ar, xb.whole(), xin, qs.whole(), ds.whole(), xrows as u32, k as u32)?;
+                    ops.moe_group_dot(rec, ar, idb.whole(), grp.whole(), slots as u32, experts as u32)?;
+                    rec.barrier();
+                    let g = |rec: &mut Recorder, ar: &mut DescriptorArena, wr, m| {
+                        ops.gemv_dot_grouped(rec, ar, q, wr, (qs.whole(), ds.whole()), got.whole(), (grp.whole(), experts as u32), m, n as u32, k as u32, slots as u32, x_div, false)
+                    };
+                    g(rec, ar, pool.whole(), Some(EMap { map: mapb.whole(), pass: EPass::Hot }))?;
+                    g(rec, ar, coldb.whole(), Some(EMap { map: mapb.whole(), pass: EPass::Cold }))
+                });
+                let (got, want) = (read_f32(&sub, &got), read_f32(&sub, &want));
+                let what = format!("gemv_dot {} k={k} {mode}", q.label());
+                assert!(got.iter().all(|v| v.is_finite()), "{what}: non-finite output (slot not written?)");
+                let err: f64 = got.iter().zip(&want).map(|(&a, &b)| (a as f64 - b as f64).powi(2)).sum::<f64>().sqrt();
+                let norm: f64 = want.iter().map(|&b| (b as f64).powi(2)).sum::<f64>().sqrt();
+                eprintln!("{what}: rel err {:.2e}", err / norm);
+                assert!(err / norm < 1.5e-2, "{what}: rel err {:.3e}", err / norm);
+            }
+        }
+    }
+}
+
 /// M13 f16 KV cache: the KV store writes each value rounded to f16 at its row.
 #[test]
 fn kv_store_f16() {
@@ -762,10 +821,10 @@ fn gemm_splitk_matches_unsplit() {
     if !split.uses_coopmat() {
         return;
     }
-    // VULKAN_LLM_SPLITK is read when Ops is built.
-    std::env::set_var("VULKAN_LLM_SPLITK", "1");
+    // MAFIC_SPLITK is read when Ops is built.
+    std::env::set_var("MAFIC_SPLITK", "1");
     let plain = Ops::new(&ctx, GemvConfigs::default()).unwrap();
-    std::env::remove_var("VULKAN_LLM_SPLITK");
+    std::env::remove_var("MAFIC_SPLITK");
     for q in QTYPES {
         for (m, n, k) in [(8usize, 512usize, 2048usize), (5, 200, 768), (16, 1024, 4096)] {
             let wb = random_weights(q, n, k, 31);

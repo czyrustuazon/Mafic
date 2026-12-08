@@ -9,11 +9,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
 
-use vulkan_llm_gguf::tokenizer::Tokenizer;
-use vulkan_llm_gguf::GgufFile;
-use vulkan_llm_graph::{Model, ModelConfig, Session, SessionConfig};
-use vulkan_llm_kernels::profile::KernelProfiles;
-use vulkan_llm_runtime::DeviceContext;
+use mafic_gguf::tokenizer::Tokenizer;
+use mafic_gguf::GgufFile;
+use mafic_graph::{Model, ModelConfig, Session, SessionConfig};
+use mafic_kernels::profile::KernelProfiles;
+use mafic_runtime::DeviceContext;
 
 use crate::sample::{SampleParams, Sampler};
 

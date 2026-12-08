@@ -1,14 +1,14 @@
 [package]
-name = "vulkan-llm-gguf"
+name = "mafic-gguf"
 version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "vulkan-llm-gguf-dump"
+name = "mafic-gguf-dump"
 path = "src/bin/gguf_dump.rs"
 
 [[bin]]
-name = "vulkan-llm-tokenize"
+name = "mafic-tokenize"
 path = "src/bin/tokenize.rs"
 
 [dependencies]

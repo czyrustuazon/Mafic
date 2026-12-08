@@ -1,10 +1,10 @@
 [package]
-name = "vulkan-llm-serve"
+name = "mafic-serve"
 version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "vulkan-llm-serve"
+name = "mafic-serve"
 path = "src/main.rs"
 
 [dependencies]
@@ -15,7 +15,7 @@ serde.workspace = true
 serde_json.workspace = true
 minijinja = { version = "2", features = ["loop_controls", "json"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }
-vulkan-llm-gguf = { path = "../gguf" }
-vulkan-llm-graph = { path = "../graph" }
-vulkan-llm-kernels = { path = "../kernels" }
-vulkan-llm-runtime = { path = "../runtime" }
+mafic-gguf = { path = "../gguf" }
+mafic-graph = { path = "../graph" }
+mafic-kernels = { path = "../kernels" }
+mafic-runtime = { path = "../runtime" }

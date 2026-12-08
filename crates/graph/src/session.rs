@@ -13,15 +13,15 @@
 use anyhow::{ensure, Result};
 use std::time::Instant;
 
-use vulkan_llm_kernels::ops::{moe_group_words, rope_table, EMap, EPass, GemvConfigs, Ops, XIn, EMAP_COLD};
-use vulkan_llm_kernels::profile::KernelProfiles;
-use vulkan_llm_runtime::{
+use mafic_kernels::ops::{moe_group_words, q8_bytes, q8_scale_bytes, rope_table, EMap, EPass, GemvConfigs, Ops, XIn, EMAP_COLD};
+use mafic_kernels::profile::KernelProfiles;
+use mafic_runtime::{
     AsRange, BufferRange, CopyQueue, DescriptorArena, DeviceBuffer, DeviceContext, HostBuffer, MemClass, Recorder, Timeline,
     Submitter,
 };
 
 use crate::model::{slot_offsets, Ffn, GateUp, Model, Weight};
-use vulkan_llm_kernels::quant::QType;
+use mafic_kernels::quant::QType;
 
 pub struct SessionConfig {
     /// KV cache length per sequence (max positions).
@@ -51,9 +51,9 @@ impl Default for SessionConfig {
 /// (2048 costs one more cold expert per layer than 512; decode unchanged).
 const MOE_CHUNK: u32 = 2048;
 
-/// MOE_CHUNK, overridable with VULKAN_LLM_MOE_CHUNK (tests: force sub-chunking on short prompts).
+/// MOE_CHUNK, overridable with MAFIC_MOE_CHUNK (tests: force sub-chunking on short prompts).
 fn moe_chunk() -> u32 {
-    std::env::var("VULKAN_LLM_MOE_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&v: &u32| v > 0).unwrap_or(MOE_CHUNK)
+    std::env::var("MAFIC_MOE_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&v: &u32| v > 0).unwrap_or(MOE_CHUNK)
 }
 
 /// Scratch and KV sizes for a model under a session config (shared by
@@ -65,6 +65,8 @@ struct ScratchSizes {
     /// MoE slots per sub-chunk; FFN activation columns.
     slots: u64,
     ffn_cols: u64,
+    /// MoE int8 GEMV input values per sub-chunk (max of gate|up and down inputs; 0 without MoE).
+    q8_vals: u64,
     /// Attention scores scratch, floats.
     scores: u64,
     /// One layer's K (or V) cache, bytes.
@@ -79,7 +81,8 @@ impl ScratchSizes {
         let ffn_cols = (t * c.ffn as u64).max(slots * c.expert_ffn as u64);
         let scores = Ops::attention_scratch_session(cfg.max_batch, cfg.n_seq, c.n_head, c.n_kv_head, c.head_dim, cfg.ctx_len);
         let kv_layer_bytes = cfg.n_seq as u64 * cfg.ctx_len as u64 * c.kv_dim() as u64 * if cfg.kv_f16 { 2 } else { 4 };
-        Self { t, mt, slots, ffn_cols, scores, kv_layer_bytes }
+        let q8_vals = if c.n_expert > 0 { (mt * c.dim as u64).max(slots * c.expert_ffn as u64) } else { 0 };
+        Self { t, mt, slots, ffn_cols, q8_vals, scores, kv_layer_bytes }
     }
 }
 
@@ -101,6 +104,9 @@ struct Scratch<'a> {
     groups: DeviceBuffer<'a>,
     /// Normed activations for the GEMM (prefill) path.
     h: DeviceBuffer<'a>,
+    /// MoE int8 GEMV input: packed int8 values and (scale, sum) per 32 (`Ops::quant_q8`).
+    xq: DeviceBuffer<'a>,
+    xd: DeviceBuffer<'a>,
     /// Last token's logits (device-local).
     logits: DeviceBuffer<'a>,
 }
@@ -232,19 +238,40 @@ const GEMM_MIN_TOKENS_SCALAR: u32 = 24;
 /// dense path is a GEMM too). Below it most experts see one or two slots, so grouped tiles
 /// are mostly padding and the per-slot GEMV is faster.
 const MOE_GEMM_MIN_TOKENS: u32 = 16;
+/// With the int8 MoE GEMV (tensor-core sessions on devices with accelerated int8 dot
+/// products) it runs from MOE_DOT_MIN_TOKENS up to this, the grouped GEMM above. 30B, full
+/// VRAM, 4090 decode tok/s, f32 per-slot GEMV / int8 / grouped GEMM: B=4 313/307/232,
+/// B=5 350/361/277, B=8 436/504/388, B=32 616/1113/992, B=48 638/1268/1282,
+/// B=64 657/1393/1565. Below 5 there is too little expert reuse to pay for quantizing x.
+const MOE_GEMM_MIN_TOKENS_DOT: u32 = 48;
+const MOE_DOT_MIN_TOKENS: u32 = 5;
 
 fn env_u32(var: &str, default: u32) -> u32 {
     std::env::var(var).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
-/// Dense GEMM threshold, overridable with VULKAN_LLM_GEMM_MIN for experiments.
+/// Dense GEMM threshold, overridable with MAFIC_GEMM_MIN for experiments.
 pub fn gemm_min_tokens(coopmat: bool) -> u32 {
-    env_u32("VULKAN_LLM_GEMM_MIN", if coopmat { GEMM_MIN_TOKENS } else { GEMM_MIN_TOKENS_SCALAR })
+    env_u32("MAFIC_GEMM_MIN", if coopmat { GEMM_MIN_TOKENS } else { GEMM_MIN_TOKENS_SCALAR })
 }
 
-/// MoE GEMM threshold, overridable with VULKAN_LLM_MOE_GEMM_MIN.
-fn moe_gemm_min_tokens() -> u32 {
-    env_u32("VULKAN_LLM_MOE_GEMM_MIN", MOE_GEMM_MIN_TOKENS)
+/// MoE GEMM threshold (higher when the int8 MoE GEMV covers the range below it),
+/// overridable with MAFIC_MOE_GEMM_MIN.
+fn moe_gemm_min_tokens(dot: bool) -> u32 {
+    env_u32("MAFIC_MOE_GEMM_MIN", if dot { MOE_GEMM_MIN_TOKENS_DOT } else { MOE_GEMM_MIN_TOKENS })
+}
+
+/// Smallest batch for the int8 MoE GEMV, overridable with MAFIC_MOE_DOT_MIN.
+fn moe_dot_min_tokens() -> u32 {
+    env_u32("MAFIC_MOE_DOT_MIN", MOE_DOT_MIN_TOKENS)
+}
+
+/// Batched-decode MoE projections below the MoE GEMM threshold use the int8 grouped GEMV
+/// (`Ops::gemv_dot_grouped`: x quantized to int8 once, weights unpacked once per expert tile)
+/// on tensor-core sessions; MAFIC_MOE_DOT=0 keeps the f32 per-slot GEMV (A/B). The exact
+/// path (no tensor cores) never uses it.
+fn moe_dot_enabled() -> bool {
+    env_u32("MAFIC_MOE_DOT", 1) != 0
 }
 
 /// M13: chunks of at least this many tokens copy a partially resident layer's cold experts
@@ -256,11 +283,11 @@ fn moe_gemm_min_tokens() -> u32 {
 const COPY_MIN_TOKENS: u32 = 256;
 
 fn copy_min_tokens() -> u32 {
-    std::env::var("VULKAN_LLM_COPY_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(COPY_MIN_TOKENS)
+    std::env::var("MAFIC_COPY_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(COPY_MIN_TOKENS)
 }
 
 /// M13: most expert swaps per call (rebalance after each forward call); per layer it is also
-/// capped by its free host entries. VULKAN_LLM_PROMOTE overrides (0 disables swapping).
+/// capped by its free host entries. MAFIC_PROMOTE overrides (0 disables swapping).
 const PROMOTE_PER_CALL: usize = 64;
 /// Score decay per forward call, and the margin a cold expert's score must beat the
 /// weakest pool expert's by to be swapped in (hysteresis against thrashing).
@@ -276,10 +303,10 @@ const SETTLE_ROUNDS: usize = 16;
 /// 137 → 125). Async from B=8: PP 3785 → 4430, B=32 4612 → 5010, TG unchanged.
 const ASYNC_SETTLE_MIN_SEQS: usize = 8;
 
-/// Whether a prefill of `seqs` sequences settles synchronously. VULKAN_LLM_SYNC_SETTLE=1 / 0
+/// Whether a prefill of `seqs` sequences settles synchronously. MAFIC_SYNC_SETTLE=1 / 0
 /// forces sync / async.
 fn sync_settle(seqs: usize) -> bool {
-    match std::env::var("VULKAN_LLM_SYNC_SETTLE").ok().as_deref() {
+    match std::env::var("MAFIC_SYNC_SETTLE").ok().as_deref() {
         Some("1") => true,
         Some("0") => false,
         _ => seqs < ASYNC_SETTLE_MIN_SEQS,
@@ -287,7 +314,7 @@ fn sync_settle(seqs: usize) -> bool {
 }
 
 fn promote_per_call() -> usize {
-    std::env::var("VULKAN_LLM_PROMOTE").ok().and_then(|v| v.parse().ok()).unwrap_or(PROMOTE_PER_CALL)
+    std::env::var("MAFIC_PROMOTE").ok().and_then(|v| v.parse().ok()).unwrap_or(PROMOTE_PER_CALL)
 }
 
 fn f32_buf<'a>(ctx: &'a DeviceContext, floats: u64) -> Result<DeviceBuffer<'a>> {
@@ -311,8 +338,9 @@ impl<'a, 'm> Session<'a, 'm> {
             + z.slots * c.dim as u64
             + 2 * z.slots
             + moe_group_words(z.slots as u32, c.n_expert.max(1))
+            + z.q8_vals / 2 + z.q8_vals / 16
             + c.vocab as u64 * cfg.n_seq as u64;
-        kv + rope + floats * 4 + vulkan_llm_kernels::ops::SPLITK_SCRATCH_BYTES + (64 << 20)
+        kv + rope + floats * 4 + mafic_kernels::ops::SPLITK_SCRATCH_BYTES + (64 << 20)
     }
 
     pub fn new(ctx: &'a DeviceContext, model: &'m Model<'a>, profiles: &KernelProfiles, cfg: SessionConfig) -> Result<Self> {
@@ -357,6 +385,8 @@ impl<'a, 'm> Session<'a, 'm> {
             expert_w: f32_buf(ctx, slots)?,
             groups: f32_buf(ctx, moe_group_words(slots as u32, c.n_expert.max(1)))?,
             h: f32_buf(ctx, t * c.dim as u64)?,
+            xq: f32_buf(ctx, z.q8_vals / 2)?,
+            xd: f32_buf(ctx, z.q8_vals / 16)?,
             logits: f32_buf(ctx, c.vocab as u64 * cfg.n_seq as u64)?,
         };
         // M13 expert maps (one aligned row per layer) and routed-id logging.
@@ -995,7 +1025,19 @@ impl<'a> Graph<'a, '_> {
         let gemm = t >= gemm_min_tokens(ops.uses_coopmat());
         // The MoE GEMV reads the explicitly normed `h` when the dense path is a GEMM, but a
         // GEMM can't apply a fused norm, so MoE GEMM implies dense GEMM.
-        let moe_gemm = gemm && t >= moe_gemm_min_tokens();
+        // Int8 MoE GEMV available (tensor-core sessions only: it is not bit-exact).
+        let dot_ok = ops.uses_coopmat() && ops.has_gemv_dot() && moe_dot_enabled();
+        let moe_gemm = gemm && t >= moe_gemm_min_tokens(dot_ok);
+        // MoE over several tokens below the GEMM threshold: int8 grouped GEMV.
+        let moe_dot = dot_ok && !moe_gemm && t >= moe_dot_min_tokens();
+        // Quantized MoE input (`quant_q8`) for `rows` rows of `k`, read by gemv_dot.
+        let q8 = |rows: u32, k: u32| (s.xq.slice(0, q8_bytes(rows, k)), s.xd.slice(0, q8_scale_bytes(rows, k)));
+        let quant = |rec: &mut Recorder, ar: &mut DescriptorArena, src: BufferRange, xin: XIn, rows: u32, k: u32| -> Result<()> {
+            let (qs, ds) = q8(rows, k);
+            ops.quant_q8(rec, ar, src, xin, qs, ds, rows, k)?;
+            rec.barrier();
+            Ok(())
+        };
         let act = |b: &DeviceBuffer, width: u32| b.slice(0, t as u64 * width as u64 * f);
         let x = act(&s.x, c.dim);
         let h = act(&s.h, c.dim);
@@ -1042,6 +1084,9 @@ impl<'a> Graph<'a, '_> {
                        emap: Option<EMap>| {
             if moe_gemm {
                 ops.gemm_q_mapped(rec, ar, w.q, w.range(), src, dst, Some((grp, c.n_expert)), emap, cols, w.n, w.k, x_div, false)
+            } else if moe_dot && w.q != QType::F32 {
+                // x was quantized by `quant` (ffn_in / before the down projection).
+                ops.gemv_dot_grouped(rec, ar, w.q, w.range(), q8(cols / x_div, w.k), dst, (grp, c.n_expert), emap, w.n, w.k, cols, x_div, false)
             } else {
                 ops.gemv_mapped(rec, ar, w.q, w.range(), src, xin, dst, Some(ids), emap, w.n, w.k, cols, x_div, false)
             }
@@ -1211,6 +1256,9 @@ impl<'a> Graph<'a, '_> {
                         if moe_gemm {
                             ops.moe_group(rec, ar, ids, grp, slots, c.n_expert)?;
                             rec.barrier();
+                        } else if moe_dot {
+                            ops.moe_group_dot(rec, ar, ids, grp, slots, c.n_expert)?;
+                            rec.barrier();
                         }
                         let id_at = (li as u64 * mb + r0 as u64) * k as u64 * 4;
                         if let Some(cap) = cap {
@@ -1240,7 +1288,13 @@ impl<'a> Graph<'a, '_> {
                             },
                             None => {}
                         }
+                        if moe_dot {
+                            quant(rec, ar, src, xin, n, c.dim)?;
+                        }
                         let (dx, dxin) = ffn_in(rec, ar, &passes, src, xin, slots, c.expert_ffn, Some((ids, grp)), k)?;
+                        if moe_dot {
+                            quant(rec, ar, dx, dxin, slots, c.expert_ffn)?;
+                        }
                         let y = s.expert_out.slice(0, slots as u64 * c.dim as u64 * f);
                         for p in &passes {
                             moe_lin(rec, ar, p.down, dx, dxin, y, ids, grp, slots, 1, p.emap)?;

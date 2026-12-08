@@ -2,7 +2,7 @@
 //! placement of kernel runs against them.
 
 use anyhow::{Context, Result};
-use vulkan_llm_runtime::{shader, ComputeKernel, DeviceBuffer, DeviceContext, GpuBuffer, KernelDesc, Submitter};
+use mafic_runtime::{shader, ComputeKernel, DeviceBuffer, DeviceContext, GpuBuffer, KernelDesc, Submitter};
 
 use crate::matmul::MatmulRun;
 
@@ -48,7 +48,7 @@ fn measure_read_impl(ctx: &DeviceContext, bytes: u64, runs: usize, pinned: bool)
     let submitter = Submitter::new(ctx)?;
     let (dev, host);
     let src: &dyn GpuBuffer = if pinned {
-        let mut h = vulkan_llm_runtime::HostBuffer::pinned(ctx, n4 as u64 * 16)?;
+        let mut h = mafic_runtime::HostBuffer::pinned(ctx, n4 as u64 * 16)?;
         h.bytes_mut().fill(0);
         host = h;
         &host

@@ -1,13 +1,13 @@
 //! M2: dump a device dossier to `profiles/device/<slug>.json`.
 //!
-//! Device selection follows the smoke binary (`VULKAN_LLM_DEVICE_INDEX`,
-//! `VULKAN_LLM_PREFER_VENDOR`).
+//! Device selection follows the smoke binary (`MAFIC_DEVICE_INDEX`,
+//! `MAFIC_PREFER_VENDOR`).
 //!
-//! Usage: `vulkan-llm-dossier [--out <path>] [--stdout]`
+//! Usage: `mafic-dossier [--out <path>] [--stdout]`
 
 use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
-use vulkan_llm_runtime::{DeviceContext, DeviceDossier};
+use mafic_runtime::{DeviceContext, DeviceDossier};
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -20,7 +20,7 @@ fn main() -> Result<()> {
             "--out" => out = Some(args.next().context("--out needs a path")?.into()),
             "--stdout" => stdout_only = true,
             "-h" | "--help" => {
-                println!("usage: vulkan-llm-dossier [--out <path>] [--stdout]");
+                println!("usage: mafic-dossier [--out <path>] [--stdout]");
                 return Ok(());
             }
             other => bail!("unknown argument {other:?}"),
@@ -51,7 +51,7 @@ fn main() -> Result<()> {
 
     let d = &dossier.device;
     let s = &dossier.subgroup;
-    println!("vulkan-llm M2 dossier");
+    println!("mafic M2 dossier");
     println!("  device:       {} ({})", d.name, d.device_type);
     println!("  fingerprint:  {}", d.fingerprint);
     println!(

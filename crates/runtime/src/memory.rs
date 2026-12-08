@@ -18,7 +18,7 @@ use anyhow::{bail, Result};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Environment variable with the VRAM budget, e.g. `16G`.
-pub const VRAM_BUDGET_ENV: &str = "VULKAN_LLM_VRAM_BUDGET";
+pub const VRAM_BUDGET_ENV: &str = "MAFIC_VRAM_BUDGET";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemClass {

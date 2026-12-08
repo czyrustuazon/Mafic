@@ -9,25 +9,25 @@
 //! use the same GEMV kernels per row as a single sequence, so they must match exactly;
 //! larger batches use the tensor-core GEMM (f16 inputs), so near-tie flips are possible.
 //!
-//! Usage: vulkan-llm-batched --model M [--vram-budget 16G] [--npp 128] [--ntg 128]
+//! Usage: mafic-batched --model M [--vram-budget 16G] [--npp 128] [--ntg 128]
 //!        [--npl 1,8,16,32] [--batch 2048] [--kv-f32] [--verify] [--no-coopmat] [--profile]
 //!        [--json]
 //!
 //! `--profile` prints the per-dispatch GPU time of 4 batched decode steps per B instead.
 //!
 //! `--json` prints one JSON object per line on stdout instead of the table (read by
-//! `vulkan-llm-repro`): a `setup` record, then one `row` (or `verify`) record per B.
+//! `mafic-repro`): a `setup` record, then one `row` (or `verify`) record per B.
 //!
 //! `--batch` is the prefill chunk (tokens per forward call), like llama.cpp's `-ub`.
 
 use anyhow::{bail, Context, Result};
 use std::time::Instant;
 
-use vulkan_llm_gguf::tokenizer::Tokenizer;
-use vulkan_llm_gguf::GgufFile;
-use vulkan_llm_graph::{argmax, gemm_min_tokens, Model, ModelConfig, Session, SessionConfig};
-use vulkan_llm_kernels::profile::KernelProfiles;
-use vulkan_llm_runtime::{parse_size, validation_issue_count, DeviceContext};
+use mafic_gguf::tokenizer::Tokenizer;
+use mafic_gguf::GgufFile;
+use mafic_graph::{argmax, gemm_min_tokens, Model, ModelConfig, Session, SessionConfig};
+use mafic_kernels::profile::KernelProfiles;
+use mafic_runtime::{parse_size, validation_issue_count, DeviceContext};
 
 const TEXT: &str = include_str!("../../../../parity/prompt3.txt");
 

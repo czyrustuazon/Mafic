@@ -1,5 +1,5 @@
 use anyhow::Result;
-use vulkan_llm_runtime::{run_vector_add_smoke, validation_issue_count, DeviceContext};
+use mafic_runtime::{run_vector_add_smoke, validation_issue_count, DeviceContext};
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -19,7 +19,7 @@ fn main() -> Result<()> {
     drop(ctx);
     let issues = validation_issue_count();
 
-    println!("vulkan-llm M1 smoke");
+    println!("mafic M1 smoke");
     println!("  device:          {}", result.device_name);
     println!("  subgroup_size:   {}", result.subgroup_size);
     println!("  samples_ok:      {}", result.samples_ok);
@@ -28,7 +28,7 @@ fn main() -> Result<()> {
     if validation {
         println!("  validation:      on, {issues} issue(s)");
     } else {
-        println!("  validation:      off (set VULKAN_LLM_VALIDATION=1)");
+        println!("  validation:      off (set MAFIC_VALIDATION=1)");
     }
 
     if !result.samples_ok {

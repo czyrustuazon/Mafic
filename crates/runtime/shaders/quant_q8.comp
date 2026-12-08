@@ -1,0 +1,91 @@
+#version 460
+// Quantize activation rows to q8_1-style int8 for the int8 MoE GEMV (gemv_dot.glsl):
+//   v = xin(x[row])                         (gemv_xin.glsl modes; RMS norm applied in full)
+//   per 32-value block b:  d = max|v| / 127,  q = round(v / d),  s = Σ v (unquantized)
+//   residual:              r = round((v / d - q) · 254)   (|v / d - q| ≤ 1/2, so |r| ≤ 127)
+//   so v ≈ d · (q + r / 254): about 15 bits per value, finer than f16.
+//   qs[row · k/4 + i]               q: 4 int8 values packed little-endian (values 4i .. 4i+3)
+//   qs[(rows + row) · k/4 + i]      r: same packing (the residual plane follows the q plane)
+//   ds[row · k/32 + b]              (d, s)
+// One workgroup per row; a thread handles 4 consecutive values, so a block is 8 lanes.
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer X { vec4 x4[]; };
+layout(set = 0, binding = 1) readonly buffer G { vec4 g4[]; }; // XIN_RMSNORM weight [k]
+layout(set = 0, binding = 2) writeonly buffer Q { uint qs[]; };
+layout(set = 0, binding = 3) writeonly buffer D { vec2 ds[]; };
+
+layout(push_constant) uniform Push {
+    uint k;     // values per output row (multiple of 256)
+    uint xmode; // XIN_*
+    float eps;  // XIN_RMSNORM
+    uint rows;  // rows in this dispatch (the residual plane starts at rows · k/4)
+};
+
+#include "gemv_xin.glsl"
+
+shared float red[8];
+
+uint pack8(ivec4 q) {
+    return (uint(q.x) & 0xFFu) | ((uint(q.y) & 0xFFu) << 8) | ((uint(q.z) & 0xFFu) << 16) | ((uint(q.w) & 0xFFu) << 24);
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint k4 = k / 4u;
+    // XIN_SWIGLU rows are [gate | up], 2k floats.
+    const uint base4 = row * (xmode == XIN_SWIGLU ? 2u * k4 : k4);
+
+    float r = 1.0;
+    if (xmode == XIN_RMSNORM) {
+        float ssq = 0.0;
+        for (uint i4 = tid; i4 < k4; i4 += 256u) {
+            const vec4 v = x4[base4 + i4];
+            ssq += dot(v, v);
+        }
+        ssq = subgroupAdd(ssq);
+        if (subgroupElect()) {
+            red[gl_SubgroupID] = ssq;
+        }
+        barrier();
+        float tot = 0.0;
+        for (uint i = 0; i < gl_NumSubgroups; ++i) {
+            tot += red[i];
+        }
+        r = inversesqrt(tot / float(k) + eps);
+    }
+
+    // k is a multiple of 256, so every 8-lane cluster is either fully in range or fully out.
+    for (uint i4 = tid; i4 < k4; i4 += 256u) {
+        vec4 v;
+        if (xmode == XIN_SWIGLU) {
+            const vec4 g = x4[base4 + i4];
+            const vec4 u = x4[base4 + k4 + i4];
+            v = g / (1.0 + exp(-g)) * u;
+        } else {
+            v = x4[base4 + i4];
+            if (xmode == XIN_RMSNORM) {
+                v *= g4[i4] * r;
+            }
+        }
+        const vec4 a = abs(v);
+        const float amax = subgroupClusteredMax(max(max(a.x, a.y), max(a.z, a.w)), 8u);
+        const float sum = subgroupClusteredAdd(v.x + v.y + v.z + v.w, 8u);
+        const float d = amax / 127.0;
+        const float id = d > 0.0 ? 1.0 / d : 0.0;
+        const vec4 qf = round(v * id);
+        const ivec4 rq = clamp(ivec4(round((v * id - qf) * 254.0)), ivec4(-127), ivec4(127));
+        qs[row * k4 + i4] = pack8(ivec4(qf));
+        qs[(rows + row) * k4 + i4] = pack8(rq);
+        if ((i4 & 7u) == 0u) {
+            ds[row * (k / 32u) + i4 / 8u] = vec2(d, sum);
+        }
+    }
+}

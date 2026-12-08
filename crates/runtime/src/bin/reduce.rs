@@ -1,9 +1,9 @@
 //! M3: subgroup-32 reduction vs CPU, timed with GPU timestamps.
 //!
-//! Usage: `vulkan-llm-reduce [--n <elements>] [--wg <workgroup size>] [--runs <k>]`
+//! Usage: `mafic-reduce [--n <elements>] [--wg <workgroup size>] [--runs <k>]`
 
 use anyhow::{bail, Context, Result};
-use vulkan_llm_runtime::{run_subgroup_reduce, validation_issue_count, DeviceContext};
+use mafic_runtime::{run_subgroup_reduce, validation_issue_count, DeviceContext};
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -19,7 +19,7 @@ fn main() -> Result<()> {
             "--wg" => wg = value()?.parse()?,
             "--runs" => runs = value()?.parse()?,
             "-h" | "--help" => {
-                println!("usage: vulkan-llm-reduce [--n <elements>] [--wg <size>] [--runs <k>]");
+                println!("usage: mafic-reduce [--n <elements>] [--wg <size>] [--runs <k>]");
                 return Ok(());
             }
             other => bail!("unknown argument {other:?}"),
@@ -33,7 +33,7 @@ fn main() -> Result<()> {
     drop(ctx);
     let issues = validation_issue_count();
 
-    println!("vulkan-llm M3 subgroup reduce");
+    println!("mafic M3 subgroup reduce");
     println!("  device:           {device}");
     println!("  n:                {} ({:.1} MiB f32)", r.n, r.n as f64 * 4.0 / (1 << 20) as f64);
     println!("  workgroup:        {} x {} groups", r.workgroup_size, r.groups);
@@ -55,7 +55,7 @@ fn main() -> Result<()> {
     if validation {
         println!("  validation:       on, {issues} issue(s)");
     } else {
-        println!("  validation:       off (set VULKAN_LLM_VALIDATION=1)");
+        println!("  validation:       off (set MAFIC_VALIDATION=1)");
     }
 
     if !r.ok() {

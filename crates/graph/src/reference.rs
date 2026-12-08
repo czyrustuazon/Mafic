@@ -8,8 +8,8 @@
 use anyhow::{ensure, Context, Result};
 use std::thread;
 
-use vulkan_llm_gguf::GgufFile;
-use vulkan_llm_kernels::quant::{dequantize, QType};
+use mafic_gguf::GgufFile;
+use mafic_kernels::quant::{dequantize, QType};
 
 use crate::model::{Arch, ModelConfig};
 
@@ -269,11 +269,11 @@ pub fn forward(g: &GgufFile, cfg: &ModelConfig, tokens: &[u32], logits_at: &[usi
     Ok(out)
 }
 
-fn read_mat_type(t: &vulkan_llm_gguf::TensorInfo) -> Result<QType> {
+fn read_mat_type(t: &mafic_gguf::TensorInfo) -> Result<QType> {
     Ok(match t.ggml_type {
-        vulkan_llm_gguf::GgmlType::F32 => QType::F32,
-        vulkan_llm_gguf::GgmlType::Q4K => QType::Q4K,
-        vulkan_llm_gguf::GgmlType::Q6K => QType::Q6K,
+        mafic_gguf::GgmlType::F32 => QType::F32,
+        mafic_gguf::GgmlType::Q4K => QType::Q4K,
+        mafic_gguf::GgmlType::Q6K => QType::Q6K,
         other => anyhow::bail!("{}: type {other:?} unsupported", t.name),
     })
 }

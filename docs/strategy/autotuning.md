@@ -67,7 +67,7 @@ entries[] {
 
 Key = (kernel_id, variant, dtype, shape); re-tuning a key replaces that row and keeps the rest. Every config is checked against the CPU (outputs NaN-poisoned first) before it may win; the default is always swept first and must pass, since it is the runtime fallback. Grids: `crates/tune/src/grid.rs` (`small` / `full`, ≤ 200 configs).
 
-Run: `cargo run --release -p vulkan-llm-tune -- [--kernel gemv|gemm|all] [--grid small|full] [--wtype f16|f32|all] [--shapes <substr>] [--dry-run]`.
+Run: `cargo run --release -p mafic-tune -- [--kernel gemv|gemm|all] [--grid small|full] [--wtype f16|f32|all] [--shapes <substr>] [--dry-run]`.
 
 ## Search space (solo-bounded)
 
@@ -95,7 +95,7 @@ Cap combinations (e.g. max 200 configs per kernel per device). Random sample if 
 
 ```text
 scripts/check_perf.ps1:
-  cargo run -p vulkan-llm-tune -- --verify-only --kernel gemm --device 4090
+  cargo run -p mafic-tune -- --verify-only --kernel gemm --device 4090
   fail if median_ns > golden * 1.05
 ```
 

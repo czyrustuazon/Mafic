@@ -1,6 +1,6 @@
 //! Validation layers + debug-utils messenger (M1a).
 //!
-//! Enabled with `VULKAN_LLM_VALIDATION=1`. If the Khronos validation layer is not
+//! Enabled with `MAFIC_VALIDATION=1`. If the Khronos validation layer is not
 //! installed (no LunarG SDK), we warn and continue without it rather than failing.
 //!
 //! Every validation warning/error is logged and counted; binaries call
@@ -12,7 +12,7 @@ use std::ffi::{c_void, CStr};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
-pub const VALIDATION_ENV: &str = "VULKAN_LLM_VALIDATION";
+pub const VALIDATION_ENV: &str = "MAFIC_VALIDATION";
 
 static ISSUE_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -21,7 +21,7 @@ pub fn validation_issue_count() -> u32 {
     ISSUE_COUNT.load(Ordering::Relaxed)
 }
 
-/// True when `VULKAN_LLM_VALIDATION` is set to a truthy value.
+/// True when `MAFIC_VALIDATION` is set to a truthy value.
 pub fn validation_requested() -> bool {
     match std::env::var(VALIDATION_ENV) {
         Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "off"),

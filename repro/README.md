@@ -52,7 +52,7 @@ about 4.5 minutes. Each run loads the model again, and the 30B verify is include
 
 ## What it does
 
-For each suite it runs `vulkan-llm-batched`, our equivalent of llama.cpp's
+For each suite it runs `mafic-batched`, our equivalent of llama.cpp's
 `llama-batched-bench`. B sequences each get a 128-token prompt (prefilled together), then
 128 decode steps run over all B at once.
 
@@ -115,8 +115,8 @@ comparison at the same peak VRAM.
   `profiles/autotune/<slug>.json`:
 
   ```sh
-  target/release/vulkan-llm-tune --kernel all --grid small
-  target/release/vulkan-llm-tune --kernel gemv_q --grid full
+  target/release/mafic-tune --kernel all --grid small
+  target/release/mafic-tune --kernel gemv_q --grid full
   ```
 
 - **New GPU, first time.** `--bringup` runs the full device bring-up before the suites:
@@ -125,7 +125,7 @@ comparison at the same peak VRAM.
   [docs/testing-amd.md](../docs/testing-amd.md#day-1-one-command-m16).
 - **Different GPU.** There's no band yet. The numbers are still printed and the correctness
   check still applies. To record a band for your device:
-  `vulkan-llm-repro --models DIR --record --host "<CPU, PCIe link, OS>"`. This writes the
+  `mafic-repro --models DIR --record --host "<CPU, PCIe link, OS>"`. This writes the
   medians into `manifest.json`.
 - **30b-16g slower, especially decode at B=1–16.** The cold experts are read over PCIe, so a
   slower link (PCIe 3.0, x8) or a busy host lowers those rows.

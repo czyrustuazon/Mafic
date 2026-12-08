@@ -2,7 +2,7 @@
 //! shape, keep the fastest config that matches the CPU, and persist it to the per-device
 //! profile DB. Protocol: docs/strategy/autotuning.md.
 
-pub use vulkan_llm_kernels::profile_db as db;
+pub use mafic_kernels::profile_db as db;
 pub mod grid;
 
 use anyhow::{ensure, Result};
@@ -10,18 +10,18 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use vulkan_llm_kernels::qbench::QGemvProblem;
-use vulkan_llm_kernels::quant::QType;
-use vulkan_llm_kernels::shapes::WeightShape;
-use vulkan_llm_kernels::{
+use mafic_kernels::qbench::QGemvProblem;
+use mafic_kernels::quant::QType;
+use mafic_kernels::shapes::WeightShape;
+use mafic_kernels::{
     Check, GemmConfig, GemmProblem, GemvConfig, GemvProblem, MatmulRun, Timing, WeightType,
 };
-use vulkan_llm_runtime::{DeviceContext, Submitter, SUBGROUP_SIZE};
+use mafic_runtime::{DeviceContext, Submitter, SUBGROUP_SIZE};
 
 use db::{Entry, Shape};
 use grid::Grid;
 
-pub use vulkan_llm_kernels::profile::{dtype_label, gemm_params, gemv_params};
+pub use mafic_kernels::profile::{dtype_label, gemm_params, gemv_params};
 
 /// Result of sweeping one (kernel, dtype, shape).
 pub struct Outcome {

@@ -2,9 +2,9 @@
 //! types and two tunable configs each (same SPIR-V, different specialization constants).
 //! Skips (passes with a note) when no Vulkan 1.3 device is available.
 
-use vulkan_llm_kernels::shapes::QWEN3_30B_A3B;
-use vulkan_llm_kernels::{run_gemm, run_gemv, Check, GemmConfig, GemvConfig, WeightType};
-use vulkan_llm_runtime::DeviceContext;
+use mafic_kernels::shapes::QWEN3_30B_A3B;
+use mafic_kernels::{run_gemm, run_gemv, Check, GemmConfig, GemvConfig, WeightType};
+use mafic_runtime::DeviceContext;
 
 fn device() -> Option<DeviceContext> {
     match DeviceContext::bootstrap() {

@@ -1,7 +1,7 @@
 //! M10: device-local allocations are reserved against the VRAM budget and released on drop.
 //! Skips without a Vulkan 1.3 device.
 
-use vulkan_llm_runtime::{DeviceBuffer, DeviceContext, MemClass};
+use mafic_runtime::{DeviceBuffer, DeviceContext, MemClass};
 
 #[test]
 fn device_buffers_respect_budget() {

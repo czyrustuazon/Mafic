@@ -1,24 +1,24 @@
 //! M9 parity: compare our GPU forward against (a) the f64 CPU reference
-//! ([`vulkan_llm_graph::reference`]) and (b) llama.cpp's greedy continuation + top-k logprobs.
+//! ([`mafic_graph::reference`]) and (b) llama.cpp's greedy continuation + top-k logprobs.
 //!
 //! The llama.cpp side comes from `llama-server` `/completion` with the prompt given as our
 //! token ids (`--emit-ids` prints them), `temperature: 0`, `n_probs: 10`. Comparisons are
 //! **teacher-forced** on llama.cpp's tokens, so one near-tie flip does not cascade.
 //!
 //! Usage:
-//!   vulkan-llm-parity --model M (--prompt P [--chat] | --prompt-file F) --emit-ids
-//!   vulkan-llm-parity --model M (--prompt P [--chat]) [--llama cuda.json [--floor cpu_tf.json]] [--cpu] [--gen N]
-//!   vulkan-llm-parity --model M ... --tf-prompts cuda.json   # per-step prompts for parity/llama_tf.sh
-//!   vulkan-llm-parity --compare a.json b.json                 # llama.cpp backend vs backend
+//!   mafic-parity --model M (--prompt P [--chat] | --prompt-file F) --emit-ids
+//!   mafic-parity --model M (--prompt P [--chat]) [--llama cuda.json [--floor cpu_tf.json]] [--cpu] [--gen N]
+//!   mafic-parity --model M ... --tf-prompts cuda.json   # per-step prompts for parity/llama_tf.sh
+//!   mafic-parity --compare a.json b.json                 # llama.cpp backend vs backend
 
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeSet;
 
-use vulkan_llm_gguf::tokenizer::Tokenizer;
-use vulkan_llm_gguf::GgufFile;
-use vulkan_llm_graph::{argmax, reference, Model, Session, SessionConfig};
-use vulkan_llm_kernels::profile::KernelProfiles;
-use vulkan_llm_runtime::{validation_issue_count, DeviceContext};
+use mafic_gguf::tokenizer::Tokenizer;
+use mafic_gguf::GgufFile;
+use mafic_graph::{argmax, reference, Model, Session, SessionConfig};
+use mafic_kernels::profile::KernelProfiles;
+use mafic_runtime::{validation_issue_count, DeviceContext};
 
 /// llama.cpp per-step output: chosen token and its top-k (id, logprob).
 struct LlamaStep {
@@ -133,7 +133,7 @@ fn main() -> Result<()> {
             "--emit-ids" => emit = true,
             "--cpu" => cpu = true,
             "--no-coopmat" => coopmat = false,
-            "--vram-budget" => vram_budget = Some(vulkan_llm_runtime::parse_size(&val()?)?),
+            "--vram-budget" => vram_budget = Some(mafic_runtime::parse_size(&val()?)?),
             "--llama" => llama_path = Some(val()?),
             "--gen" | "-n" => n_gen = val()?.parse()?,
             "--tf-prompts" => tf_prompts = Some(val()?),
@@ -165,7 +165,7 @@ fn main() -> Result<()> {
     let text = if chat {
         let thinks = gguf
             .get("tokenizer.chat_template")
-            .and_then(vulkan_llm_gguf::Value::as_str)
+            .and_then(mafic_gguf::Value::as_str)
             .is_some_and(|t| t.contains("<think>"));
         let think = if thinks { "<think>\n\n</think>\n\n" } else { "" };
         format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n{think}")
@@ -197,7 +197,7 @@ fn main() -> Result<()> {
     let profiles = KernelProfiles::load_for(&ctx)?;
     // --no-coopmat is the exact FP32 path: f32 KV cache too.
     let scfg = SessionConfig { ctx_len: 2048, n_seq: 1, max_batch: 512, coopmat, kv_f16: coopmat };
-    let model = Model::load(&ctx, &gguf, Session::vram_estimate(&vulkan_llm_graph::ModelConfig::from_gguf(&gguf)?, &scfg))?;
+    let model = Model::load(&ctx, &gguf, Session::vram_estimate(&mafic_graph::ModelConfig::from_gguf(&gguf)?, &scfg))?;
     let c = model.cfg.clone();
     let mut sess = Session::new(&ctx, &model, &profiles, scfg)?;
     println!("model {:?}, prompt {p} tokens; {}", c.arch, ctx.memory_report());

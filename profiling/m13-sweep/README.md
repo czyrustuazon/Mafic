@@ -137,7 +137,7 @@ columns are unchanged: the best config that fits under our peak.
 | 64 | **797** | 237 | 3.4× | **4926** | 3364 | 1.46× |
 | best over B | **807** | 282 | **2.9×** | **4926** | 3364 | **1.46×** |
 
-A single 491-token prompt (`vulkan-llm-run --bench 5`, ctx 4096, 18 cold) runs at
+A single 491-token prompt (`mafic-run --bench 5`, ctx 4096, 18 cold) runs at
 **3298 tok/s** (llama.cpp pp512 ≈ 1670 even at ncmoe 10, which doesn't fit), and decode right
 after it at 165 tok/s.
 
@@ -158,7 +158,7 @@ so its knob is `-ncmoe` (expert layers kept on the CPU). llama.cpp's KV cache is
 ours is f32 (3 GiB at 64 sequences), so the KV handicap is ours.
 
 Logs: `<build>-ncmoe<N>-<tag>.txt` (llama.cpp CUDA build from Blossom's runtime; Vulkan
-official b12032 release, same commit) and `ours16[-b<chunk>].txt` (`vulkan-llm-batched
+official b12032 release, same commit) and `ours16[-b<chunk>].txt` (`mafic-batched
 --vram-budget 16G [--batch N]`). Script: `sweep.ps1`.
 
 ## Peak VRAM (GiB over baseline)
@@ -201,7 +201,7 @@ a 32-sequence KV (27 cold), our B=32 decode is 512.
 
 The llama.cpp Vulkan build fits only at ncmoe ≥ 14, where its prefill is ≤ 780 tok/s.
 
-A single 491-token prompt (`vulkan-llm-run --bench 5`, ctx 4096) runs at 3028 tok/s. llama.cpp
+A single 491-token prompt (`mafic-run --bench 5`, ctx 4096) runs at 3028 tok/s. llama.cpp
 cannot use a ubatch larger than the prompt, and its pp512 at the cap was ≈ 1670 even at ncmoe
 10, which doesn't fit.
 

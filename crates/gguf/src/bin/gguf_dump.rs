@@ -1,11 +1,11 @@
 //! Print a GGUF file's metadata (long arrays summarized), tensor-type histogram, and the
 //! tensors of block 0 plus all non-block tensors.
 //!
-//! Usage: `vulkan-llm-gguf-dump <model.gguf> [--all-tensors]`
+//! Usage: `mafic-gguf-dump <model.gguf> [--all-tensors]`
 
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
-use vulkan_llm_gguf::{GgufFile, Value};
+use mafic_gguf::{GgufFile, Value};
 
 fn show(v: &Value) -> String {
     match v {
@@ -31,7 +31,7 @@ impl Floor for str {
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let path = args.next().context("usage: vulkan-llm-gguf-dump <model.gguf> [--all-tensors]")?;
+    let path = args.next().context("usage: mafic-gguf-dump <model.gguf> [--all-tensors]")?;
     let all = args.any(|a| a == "--all-tensors");
     let f = GgufFile::open(&path)?;
     println!("{path}: GGUF v{}, {} tensors, data at {}", f.version, f.tensors.len(), f.data_offset);

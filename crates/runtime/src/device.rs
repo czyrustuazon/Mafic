@@ -21,18 +21,21 @@ pub struct DeviceContext {
     pub properties: vk::PhysicalDeviceProperties,
     pub summary: PhysicalDeviceSummary,
     /// VK_KHR_cooperative_matrix enabled with an f16 × f16 → f32, 16×16×16, subgroup-scope
-    /// configuration (tensor cores). Off with VULKAN_LLM_NO_COOPMAT=1.
+    /// configuration (tensor cores). Off with MAFIC_NO_COOPMAT=1.
     pub coopmat_f16: bool,
     /// storageBuffer16BitAccess + shaderFloat16 enabled: f16 KV cache (M13).
     pub storage_f16: bool,
+    /// shaderIntegerDotProduct enabled and packed signed 4×8-bit dot products accelerated:
+    /// the int8 batched-decode MoE GEMV (`gemv_dot_*`). Off with MAFIC_NO_DOT4=1.
+    pub int_dot4x8: bool,
     /// VK_EXT_memory_budget enabled (heap budget/usage queries).
     pub memory_budget_ext: bool,
-    /// VK_KHR_pipeline_executable_properties enabled (VULKAN_LLM_PIPELINE_STATS=1): every
+    /// VK_KHR_pipeline_executable_properties enabled (MAFIC_PIPELINE_STATS=1): every
     /// compute pipeline prints the driver's statistics (registers, spills, ...) on stderr.
     pub pipeline_stats: bool,
     /// M10 VRAM accounting and budget for every device-local allocation.
     pub memory: MemoryTracker,
-    /// Present when `VULKAN_LLM_VALIDATION=1` and the validation layer is installed.
+    /// Present when `MAFIC_VALIDATION=1` and the validation layer is installed.
     debug_messenger: Option<DebugMessenger>,
 }
 
@@ -59,8 +62,8 @@ impl DeviceContext {
         let entry = unsafe { Entry::load().context("load Vulkan entry")? };
 
         let app_info = vk::ApplicationInfo::default()
-            .application_name(c"vulkan-llm-smoke")
-            .engine_name(c"vulkan-llm-runtime")
+            .application_name(c"mafic-smoke")
+            .engine_name(c"mafic-runtime")
             .api_version(vk::API_VERSION_1_3);
 
         let debug_config = DebugConfig::detect(&entry);
@@ -102,7 +105,7 @@ impl DeviceContext {
         let physical_device =
             select_physical_device(&instance, &physical_devices).with_context(|| {
                 format!(
-                    "select Vulkan device (set VULKAN_LLM_DEVICE_INDEX or VULKAN_LLM_PREFER_VENDOR=amd|nvidia|intel; see docs/testing-amd.md)"
+                    "select Vulkan device (set MAFIC_DEVICE_INDEX or MAFIC_PREFER_VENDOR=amd|nvidia|intel; see docs/testing-amd.md)"
                 )
             })?;
 
@@ -169,12 +172,24 @@ impl DeviceContext {
         if storage_f16 {
             features12 = features12.shader_float16(true);
         }
+        // Int8 dot products (dotPacked4x8EXT) for the batched-decode MoE GEMV: only where the
+        // packed signed form is hardware-accelerated.
+        let int_dot4x8 = std::env::var_os("MAFIC_NO_DOT4").is_none_or(|v| v != "1") && {
+            let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f13);
+            unsafe { instance.get_physical_device_features2(physical_device.handle, &mut f2) };
+            let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p13);
+            unsafe { instance.get_physical_device_properties2(physical_device.handle, &mut p2) };
+            f13.shader_integer_dot_product == vk::TRUE && p13.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE
+        };
+        features13 = features13.shader_integer_dot_product(int_dot4x8);
         // M10: VK_EXT_memory_budget for per-heap budget/usage (WDDM demotion checks).
         let memory_budget_ext = has_device_extension(&instance, physical_device.handle, vk::EXT_MEMORY_BUDGET_NAME);
         if memory_budget_ext {
             device_exts.push(vk::EXT_MEMORY_BUDGET_NAME.as_ptr());
         }
-        let pipeline_stats = std::env::var_os("VULKAN_LLM_PIPELINE_STATS").is_some_and(|v| v == "1")
+        let pipeline_stats = std::env::var_os("MAFIC_PIPELINE_STATS").is_some_and(|v| v == "1")
             && has_device_extension(&instance, physical_device.handle, ash::khr::pipeline_executable_properties::NAME);
         let mut exec_features = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default().pipeline_executable_info(true);
         if pipeline_stats {
@@ -220,6 +235,7 @@ impl DeviceContext {
             summary,
             coopmat_f16,
             storage_f16,
+            int_dot4x8,
             memory_budget_ext,
             pipeline_stats,
             memory: MemoryTracker::new(u64::MAX),
@@ -400,9 +416,9 @@ struct PDScore {
 }
 
 /// Caps [`DeviceContext::max_memory_allocation_size`] (e.g. `2G` emulates the 680M).
-pub const MAX_ALLOC_ENV: &str = "VULKAN_LLM_MAX_ALLOC";
+pub const MAX_ALLOC_ENV: &str = "MAFIC_MAX_ALLOC";
 /// Caps [`DeviceContext::max_shared_memory`] (e.g. `32K` emulates the 680M).
-pub const MAX_SHARED_ENV: &str = "VULKAN_LLM_MAX_SHARED";
+pub const MAX_SHARED_ENV: &str = "MAFIC_MAX_SHARED";
 
 /// A size from an environment variable (`parse_size` syntax); unset or unparsable is None.
 fn env_size(var: &str) -> Option<u64> {
@@ -420,13 +436,13 @@ const VENDOR_AMD: u32 = 0x1002;
 const VENDOR_NVIDIA: u32 = 0x10DE;
 const VENDOR_INTEL: u32 = 0x8086;
 
-/// `VULKAN_LLM_PREFER_VENDOR` value → PCI vendor id (name or hex id, case-insensitive).
+/// `MAFIC_PREFER_VENDOR` value → PCI vendor id (name or hex id, case-insensitive).
 fn parse_vendor(vendor: &str) -> Result<u32> {
     Ok(match vendor.trim().to_ascii_lowercase().trim_start_matches("0x") {
         "amd" | "1002" => VENDOR_AMD,
         "nvidia" | "10de" => VENDOR_NVIDIA,
         "intel" | "8086" => VENDOR_INTEL,
-        _ => bail!("unknown VULKAN_LLM_PREFER_VENDOR={vendor:?} (use amd, nvidia or intel)"),
+        _ => bail!("unknown MAFIC_PREFER_VENDOR={vendor:?} (use amd, nvidia or intel)"),
     })
 }
 
@@ -439,8 +455,8 @@ fn select_physical_device(
         bail!("no Vulkan device with a compute queue");
     }
 
-    if let Ok(index) = std::env::var("VULKAN_LLM_DEVICE_INDEX") {
-        let index: usize = index.parse().context("VULKAN_LLM_DEVICE_INDEX must be a usize")?;
+    if let Ok(index) = std::env::var("MAFIC_DEVICE_INDEX") {
+        let index: usize = index.parse().context("MAFIC_DEVICE_INDEX must be a usize")?;
         return candidates
             .into_iter()
             .find(|c| c.index == index)
@@ -448,7 +464,7 @@ fn select_physical_device(
             .with_context(|| format!("no compute-capable device at index {index}"));
     }
 
-    if let Ok(vendor) = std::env::var("VULKAN_LLM_PREFER_VENDOR") {
+    if let Ok(vendor) = std::env::var("MAFIC_PREFER_VENDOR") {
         return pick_by_vendor(instance, candidates, parse_vendor(&vendor)?);
     }
 
@@ -592,7 +608,7 @@ fn query_summary(
 /// subgroup-scope f16 × f16 → f32 16×16×16 configuration, plus shaderFloat16 and the Vulkan
 /// memory model with device scope (glslang emits both for cooperative matrices).
 fn probe_coopmat_f16(entry: &Entry, instance: &Instance, pdev: vk::PhysicalDevice) -> bool {
-    if std::env::var("VULKAN_LLM_NO_COOPMAT").is_ok_and(|v| v == "1") {
+    if std::env::var("MAFIC_NO_COOPMAT").is_ok_and(|v| v == "1") {
         return false;
     }
     let has_ext = unsafe { instance.enumerate_device_extension_properties(pdev) }

@@ -1,7 +1,7 @@
 //! M3 integration test: needs a Vulkan 1.3 GPU. Skips (passes with a note) when no usable
 //! device is found so `cargo test` still works on headless machines.
 
-use vulkan_llm_runtime::{run_subgroup_reduce, DeviceContext};
+use mafic_runtime::{run_subgroup_reduce, DeviceContext};
 
 #[test]
 fn subgroup_reduce_matches_cpu_and_pins_32_lanes() {

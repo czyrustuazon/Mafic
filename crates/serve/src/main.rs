@@ -1,6 +1,6 @@
 ﻿//! M14: OpenAI-compatible server.
 //!
-//! `vulkan-llm-serve --model <file.gguf> [--host 127.0.0.1] [--port 8080] [--ctx 4096]
+//! `mafic-serve --model <file.gguf> [--host 127.0.0.1] [--port 8080] [--ctx 4096]
 //!  [--parallel 4] [--batch 2048] [--vram-budget 16G] [--alias NAME] [--no-tuned]`
 //!
 //! Routes: `POST /v1/chat/completions`, `POST /v1/completions` (both with `stream`),
@@ -22,9 +22,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use engine::{Engine, EngineConfig, Event, Job};
 use sample::SampleParams;
 use template::ChatTemplate;
-use vulkan_llm_gguf::tokenizer::Tokenizer;
-use vulkan_llm_gguf::GgufFile;
-use vulkan_llm_graph::SessionConfig;
+use mafic_gguf::tokenizer::Tokenizer;
+use mafic_gguf::GgufFile;
+use mafic_graph::SessionConfig;
 
 struct App {
     engine: Engine,
@@ -50,12 +50,12 @@ fn main() -> Result<()> {
             "--ctx" | "-c" => cfg.session.ctx_len = value()?.parse()?,
             "--parallel" | "-np" => cfg.session.n_seq = value()?.parse()?,
             "--batch" | "-b" => cfg.session.max_batch = value()?.parse()?,
-            "--vram-budget" => cfg.vram_budget = Some(vulkan_llm_runtime::parse_size(&value()?)?),
+            "--vram-budget" => cfg.vram_budget = Some(mafic_runtime::parse_size(&value()?)?),
             "--alias" => alias = Some(value()?),
             "--no-tuned" => cfg.tuned = false,
             "-h" | "--help" => {
                 println!(
-                    "usage: vulkan-llm-serve --model <file.gguf> [--host H] [--port P] [--ctx LEN] [--parallel N] \
+                    "usage: mafic-serve --model <file.gguf> [--host H] [--port P] [--ctx LEN] [--parallel N] \
                      [--batch N] [--vram-budget SIZE] [--alias NAME] [--no-tuned]"
                 );
                 return Ok(());
@@ -107,7 +107,7 @@ fn handle(app: &App, stream: &TcpStream) -> Result<()> {
         ("OPTIONS", _) => return Ok(http::respond(stream, 204, "text/plain", b"")?),
         ("GET", "/health") => return Ok(http::respond_json(stream, 200, &json!({"status": "ok"}))?),
         ("GET", "/v1/models" | "/models") => {
-            let m = json!({"object": "list", "data": [{"id": app.model_id, "object": "model", "created": now(), "owned_by": "vulkan-llm"}]});
+            let m = json!({"object": "list", "data": [{"id": app.model_id, "object": "model", "created": now(), "owned_by": "mafic"}]});
             return Ok(http::respond_json(stream, 200, &m)?);
         }
         ("POST", "/v1/chat/completions" | "/chat/completions") => generate(app, stream, &req.body, true),

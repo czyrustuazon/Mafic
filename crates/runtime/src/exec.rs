@@ -142,7 +142,7 @@ impl<'a> Pipeline<'a> {
     }
 }
 
-/// Driver statistics of a pipeline's executables (VULKAN_LLM_PIPELINE_STATS=1), on stderr.
+/// Driver statistics of a pipeline's executables (MAFIC_PIPELINE_STATS=1), on stderr.
 fn print_pipeline_stats(ctx: &DeviceContext, pipeline: vk::Pipeline, desc: &KernelDesc) {
     let ext = ash::khr::pipeline_executable_properties::Device::new(&ctx.instance, &ctx.device);
     let info = vk::PipelineInfoKHR::default().pipeline(pipeline);

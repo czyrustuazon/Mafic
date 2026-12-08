@@ -1,13 +1,13 @@
 //! M15 repro bundle: reproduce the published numbers on your own machine.
 //!
 //! Reads `repro/manifest.json`: the models (file name, size, SHA-256, pinned download URL),
-//! the suites (`vulkan-llm-batched` arguments for a correctness check and a throughput
+//! the suites (`mafic-batched` arguments for a correctness check and a throughput
 //! run), and the expected tokens/s per device (bands, keyed by the device slug that also
 //! names the autotune profile DB). For each selected suite it
 //!
 //! 1. finds the model under `--models` and checks its size and SHA-256 (hashes are cached
 //!    in `target/repro-hash-cache.json` by path, size and mtime),
-//! 2. runs `vulkan-llm-batched --verify` (batched greedy tokens must match running each
+//! 2. runs `mafic-batched --verify` (batched greedy tokens must match running each
 //!    sequence alone),
 //! 3. runs the throughput bench `--runs` times (each a fresh process, so model load and
 //!    pool warm-up are included the same way every time) and takes the median per row,
@@ -18,7 +18,7 @@
 //! missing or wrong, a verify fails, or a row is below its band. `--record` writes the
 //! measured medians into the manifest as this device's band instead of judging them.
 //!
-//! Usage: vulkan-llm-repro --models DIR [--models DIR2] [--model KEY=PATH] [--suite NAME]
+//! Usage: mafic-repro --models DIR [--models DIR2] [--model KEY=PATH] [--suite NAME]
 //!        [--runs 3] [--skip-hash] [--skip-verify] [--manifest PATH] [--report PATH]
 //!        [--record [--host TEXT]] [--list]
 
@@ -58,7 +58,7 @@ struct ModelSpec {
 
 #[derive(Serialize, Deserialize)]
 struct Parity {
-    /// `vulkan-llm-parity` prompt arguments, one entry per `parity/out/<model>/p<i>.*.json`
+    /// `mafic-parity` prompt arguments, one entry per `parity/out/<model>/p<i>.*.json`
     /// (paths relative to the workspace root).
     prompts: Vec<Vec<String>>,
     /// Extra arguments per mode: tensor-core path, exact path.
@@ -70,10 +70,10 @@ struct Suite {
     name: String,
     model: String,
     about: String,
-    /// `vulkan-llm-batched` arguments (besides `--model` and `--json`) for the
+    /// `mafic-batched` arguments (besides `--model` and `--json`) for the
     /// correctness check; empty skips it.
     verify: Vec<String>,
-    /// `vulkan-llm-batched` arguments for the throughput run.
+    /// `mafic-batched` arguments for the throughput run.
     bench: Vec<String>,
     /// Available VRAM the suite needs; smaller devices skip it.
     #[serde(default)]
@@ -162,7 +162,7 @@ fn parse_args() -> Result<Args> {
             "--skip-tune" => a.skip_tune = true,
             "-h" | "--help" => {
                 println!(
-                    "usage: vulkan-llm-repro --models DIR [--models DIR2] [--model KEY=PATH] [--suite NAME[,NAME]] \
+                    "usage: mafic-repro --models DIR [--models DIR2] [--model KEY=PATH] [--suite NAME[,NAME]] \
                      [--runs N] [--skip-hash] [--skip-verify] [--manifest PATH] [--report PATH] \
                      [--record [--host TEXT]] [--list] [--bringup [--skip-tune]]"
                 );
@@ -203,7 +203,7 @@ fn run() -> Result<()> {
             .map(|n| manifest.suites.iter().find(|s| &s.name == n).with_context(|| format!("no suite {n:?} (see --list)")))
             .collect::<Result<_>>()?
     };
-    let batched = sibling_exe("vulkan-llm-batched")?;
+    let batched = sibling_exe("mafic-batched")?;
     let dev = device_info()?;
     println!(
         "device: {} ({}, driver {}), {:.1} GiB VRAM available",
@@ -326,7 +326,7 @@ fn run() -> Result<()> {
         if profile_rows == 0 {
             println!(
                 "WARNING: no usable autotune rows for this device and driver ({} stale). Kernels run with default \
-                 configs; tune first: vulkan-llm-tune --kernel all --grid small, then vulkan-llm-tune --kernel gemv_q --grid full",
+                 configs; tune first: mafic-tune --kernel all --grid small, then mafic-tune --kernel gemv_q --grid full",
                 setup["profile_stale"]
             );
         }
@@ -378,7 +378,7 @@ fn run() -> Result<()> {
 
     let date = today();
     let report = json!({
-        "tool": "vulkan-llm-repro",
+        "tool": "mafic-repro",
         "version": env!("CARGO_PKG_VERSION"),
         "date": date,
         "os": std::env::consts::OS,
@@ -473,7 +473,7 @@ fn judge(measured: &[BandRow], expected: Option<&Vec<BandRow>>, tol: f64, record
     (out, all_ok)
 }
 
-/// Run `vulkan-llm-batched --model M --json ARGS`; stderr goes to the terminal, stdout's
+/// Run `mafic-batched --model M --json ARGS`; stderr goes to the terminal, stdout's
 /// JSON lines are returned with whether the process succeeded.
 fn run_batched(bin: &Path, model: &Path, args: &[String]) -> Result<(Vec<Value>, bool)> {
     println!("$ {} --model {} {} --json", bin.display(), model.display(), args.join(" "));
@@ -503,12 +503,12 @@ struct DeviceInfo {
     name: String,
     slug: String,
     fingerprint: String,
-    /// VRAM available to us: the VK_EXT_memory_budget figure, or `VULKAN_LLM_VRAM_BUDGET`.
+    /// VRAM available to us: the VK_EXT_memory_budget figure, or `MAFIC_VRAM_BUDGET`.
     vram: u64,
 }
 
 fn device_info() -> Result<DeviceInfo> {
-    let ctx = vulkan_llm_runtime::DeviceContext::bootstrap().context("create the Vulkan device")?;
+    let ctx = mafic_runtime::DeviceContext::bootstrap().context("create the Vulkan device")?;
     Ok(DeviceInfo {
         name: ctx.device_name().to_string_lossy().into_owned(),
         slug: ctx.slug(),
@@ -556,19 +556,19 @@ fn bringup(args: &Args, manifest: &Manifest, dev: &DeviceInfo) -> Result<(Value,
     models.sort_by_key(|m| m.1.bytes);
 
     let mut steps = vec![
-        Step { env: vec![("VULKAN_LLM_VALIDATION", "1")], ..Step::new("smoke", "vulkan-llm-smoke", &[]) },
-        Step::new("dossier", "vulkan-llm-dossier", &[]),
-        Step { env: vec![("VULKAN_LLM_VALIDATION", "1")], ..Step::new("subgroup-reduce", "vulkan-llm-reduce", &[]) },
+        Step { env: vec![("MAFIC_VALIDATION", "1")], ..Step::new("smoke", "mafic-smoke", &[]) },
+        Step::new("dossier", "mafic-dossier", &[]),
+        Step { env: vec![("MAFIC_VALIDATION", "1")], ..Step::new("subgroup-reduce", "mafic-reduce", &[]) },
     ];
     if !args.skip_tune {
-        steps.push(Step::new("tune", "vulkan-llm-tune", &["--kernel", "all", "--grid", "small"]));
-        steps.push(Step::new("tune-gemv_q", "vulkan-llm-tune", &["--kernel", "gemv_q", "--grid", "full"]));
+        steps.push(Step::new("tune", "mafic-tune", &["--kernel", "all", "--grid", "small"]));
+        steps.push(Step::new("tune-gemv_q", "mafic-tune", &["--kernel", "gemv_q", "--grid", "full"]));
     }
     if let Some((_, _, path)) = models.first() {
         // Every pipeline the model uses, under the validation layers, on a short batched run.
         let p = path.display().to_string();
         let a = ["--model", p.as_str(), "--npl", "4", "--npp", "32", "--ntg", "8", "--verify"];
-        steps.push(Step { env: vec![("VULKAN_LLM_VALIDATION", "1")], ..Step::new("validation", "vulkan-llm-batched", &a) });
+        steps.push(Step { env: vec![("MAFIC_VALIDATION", "1")], ..Step::new("validation", "mafic-batched", &a) });
     }
     if let Some(par) = &manifest.parity {
         for (key, spec, path) in &models {
@@ -589,7 +589,7 @@ fn bringup(args: &Args, manifest: &Manifest, dev: &DeviceInfo) -> Result<(Value,
                     a.push(out.join(format!("p{i}.cpu_tf.json")).display().to_string());
                     a.extend(mode.iter().cloned());
                     let label = if mode.iter().any(|m| m == "--no-coopmat") { "exact" } else { "default" };
-                    steps.push(Step { name: format!("parity-{key}-{label}-p{i}"), bin: "vulkan-llm-parity", args: a, env: Vec::new() });
+                    steps.push(Step { name: format!("parity-{key}-{label}-p{i}"), bin: "mafic-parity", args: a, env: Vec::new() });
                 }
             }
         }

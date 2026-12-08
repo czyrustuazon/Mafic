@@ -2,7 +2,7 @@
 # M15 repro (Linux / macOS / Git Bash): build, run the tests, then check correctness and
 # throughput against the expected bands in repro/manifest.json.
 # Usage: repro/run.sh --models <dir with the GGUFs> [--suite 8b|30b-16g] [--runs N]
-#        [--skip-tests] [any other vulkan-llm-repro option]
+#        [--skip-tests] [any other mafic-repro option]
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -22,4 +22,4 @@ cargo build --release --workspace
 if [ "$skip_tests" = 0 ]; then
   cargo test --release --workspace
 fi
-exec target/release/vulkan-llm-repro ${args[@]+"${args[@]}"}
+exec target/release/mafic-repro ${args[@]+"${args[@]}"}

@@ -4,10 +4,10 @@
 use anyhow::{bail, ensure, Context, Result};
 use std::time::Instant;
 
-use vulkan_llm_gguf::{GgmlType, GgufFile, TensorInfo};
-use vulkan_llm_kernels::ops::EMAP_COLD;
-use vulkan_llm_kernels::quant::{QType, QK};
-use vulkan_llm_runtime::{fmt_bytes, AsRange, BufferRange, DeviceBuffer, DeviceContext, HostBuffer, MemClass, Submitter};
+use mafic_gguf::{GgmlType, GgufFile, TensorInfo};
+use mafic_kernels::ops::EMAP_COLD;
+use mafic_kernels::quant::{QType, QK};
+use mafic_runtime::{fmt_bytes, AsRange, BufferRange, DeviceBuffer, DeviceContext, HostBuffer, MemClass, Submitter};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arch {
@@ -229,7 +229,7 @@ pub fn slot_offsets(sizes: &[u64], align: u64) -> (Vec<u64>, u64) {
 /// weights are the only candidates (~94% of Qwen3-30B-A3B). Experts, not whole layers, are
 /// the unit because routing is skewed: on real text the top quarter of a layer's experts take
 /// ~70–80% of its selections, so a VRAM pool of each layer's hot experts serves most tokens
-/// and only the rare cold ones cross PCIe (`vulkan-llm-route-stats`; the session keeps the
+/// and only the rare cold ones cross PCIe (`mafic-route-stats`; the session keeps the
 /// pools hot by swapping). The cold count is the same for every layer.
 #[derive(Debug, Clone, Default)]
 pub struct ResidencyPlan {

@@ -1,22 +1,22 @@
 [package]
-name = "vulkan-llm-graph"
+name = "mafic-graph"
 version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "vulkan-llm-run"
+name = "mafic-run"
 path = "src/bin/run.rs"
 
 [[bin]]
-name = "vulkan-llm-parity"
+name = "mafic-parity"
 path = "src/bin/parity.rs"
 
 [[bin]]
-name = "vulkan-llm-batched"
+name = "mafic-batched"
 path = "src/bin/batched.rs"
 
 [[bin]]
-name = "vulkan-llm-route-stats"
+name = "mafic-route-stats"
 path = "src/bin/route_stats.rs"
 
 [dependencies]
@@ -25,7 +25,7 @@ ash.workspace = true
 bytemuck.workspace = true
 env_logger.workspace = true
 log.workspace = true
-vulkan-llm-gguf = { path = "../gguf" }
-vulkan-llm-kernels = { path = "../kernels" }
-vulkan-llm-runtime = { path = "../runtime" }
+mafic-gguf = { path = "../gguf" }
+mafic-kernels = { path = "../kernels" }
+mafic-runtime = { path = "../runtime" }
 serde_json.workspace = true

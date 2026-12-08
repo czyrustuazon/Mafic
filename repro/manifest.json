@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "about": "M15 repro bundle. Each suite runs vulkan-llm-batched (llama-batched-bench style: B sequences, 128 prompt tokens each, then 128 batched decode steps) after a correctness check, and compares the median of the runs with the band measured on the same device. 30b-16g is the M13 headline: Qwen3-Coder-30B-A3B held under a 16 GiB VRAM budget, with the experts that don't fit kept in pinned host memory.",
+  "about": "M15 repro bundle. Each suite runs mafic-batched (llama-batched-bench style: B sequences, 128 prompt tokens each, then 128 batched decode steps) after a correctness check, and compares the median of the runs with the band measured on the same device. 30b-16g is the M13 headline: Qwen3-Coder-30B-A3B held under a 16 GiB VRAM budget, with the experts that don't fit kept in pinned host memory.",
   "models": {
     "qwen3-8b": {
       "file": "Qwen3-8B-Q4_K_M.gguf",

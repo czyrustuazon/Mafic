@@ -1,8 +1,8 @@
 //! Search grids (docs/strategy/autotuning.md § Search space). Bounded on purpose: at most
 //! [`MAX_CONFIGS`] per kernel, subsampled deterministically when a grid is bigger.
 
-use vulkan_llm_kernels::{GemmConfig, GemvConfig};
-use vulkan_llm_runtime::SUBGROUP_SIZE;
+use mafic_kernels::{GemmConfig, GemvConfig};
+use mafic_runtime::SUBGROUP_SIZE;
 
 pub const MAX_CONFIGS: usize = 200;
 

@@ -65,7 +65,7 @@ Reviewed against the repo at M1. The overall shape (harness → autotune → dec
 | 7 | **Windows WDDM can silently demote VRAM to system memory**, which breaks "no silent OOM" and skews benchmarks. | M10 uses `VK_EXT_memory_budget`; wedge benches log heap budget/usage (and are re-run on Linux before publishing). |
 | 9 | **(2026-11-27) Test model changed to Qwen 30B.** Requested change: tests use Qwen3-30B-A3B instead of Llama-3 8B. It's an MoE (`qwen3moe`, 48 layers, 128 experts, 8 active, ~3.3B active params). Q4_K_M is ~17–18.6 GB, which fits the 4090 whole but **not a 16 GB cap**, so it doubles as the natural M13 wedge model (expert streaming). | See [Test models](#test-models). M6 adds QK-norm and MoE ops. M8 targets `qwen3` + `qwen3moe` with the Qwen2 BPE pre-tokenizer. M9 and M13 run on Qwen3-30B-A3B. Bring-up and the 680M use dense Qwen3-8B. |
 | 10 | **(2026-11-28) M9 "greedy tokens match for ≥64 tokens" is unachievable against llama.cpp by any exact implementation.** llama.cpp quantizes activations (Q8_1 on CUDA, Q8_K on CPU); its own CUDA and CPU backends disagree by 0.4–0.8 nat (mean, mid-probability tokens) and flip top-1 at near-ties. Our GPU matches an f64 CPU reference to 1e-4 logits, and that reference diverges from llama.cpp at the same near-ties. No `llama-eval-callback` in the local build for per-layer dumps. | M9 gates on teacher-forced logprobs relative to llama.cpp's CUDA-vs-CPU floor, plus exact GPU-vs-CPU-reference checks (hidden states, expert ids, logits). Free-running identity is reported. |
-| 8 | **Repo hygiene contradictions:** `.gitignore` ignored device dossiers and `shaders/spv/` that the plan says to commit/archive. The tune command differed between docs. `rust-version = 1.75` but the code uses C-string literals (1.77+). The project is not a git repo yet. | Fixed `.gitignore` and `rust-version`. SPIR-V stays a build artifact, linked to the DB via `spv_hash`. One tune command: `cargo run -p vulkan-llm-tune --`. Run `git init` before M2. |
+| 8 | **Repo hygiene contradictions:** `.gitignore` ignored device dossiers and `shaders/spv/` that the plan says to commit/archive. The tune command differed between docs. `rust-version = 1.75` but the code uses C-string literals (1.77+). The project is not a git repo yet. | Fixed `.gitignore` and `rust-version`. SPIR-V stays a build artifact, linked to the DB via `spv_hash`. One tune command: `cargo run -p mafic-tune --`. Run `git init` before M2. |
 
 ---
 
@@ -94,7 +94,7 @@ Both models share the attention block (GQA + per-head **QK RMS-norm**), the toke
 | M1 | Compute harness | `vkCmdDispatch` smoke test; fence ✓ (done) |
 | M1a | Debug hygiene | `VK_LAYER_KHRONOS_validation` + debug-utils messenger enabled in debug builds (env toggle); smoke is validation-clean |
 | M2 | Device dossier | Dump limits, queue families (incl. **dedicated transfer** family), memory heaps/types (incl. device-local+host-visible / ReBAR), `timestampPeriod`, subgroup props (`subgroupSize`, `min/maxSubgroupSize`, `requiredSubgroupSizeStages`, supported ops), feature support for `shaderFloat16`, `storageBuffer16BitAccess`, `shaderInt8`/8-bit storage, `VK_KHR_cooperative_matrix`, `VK_KHR_shader_integer_dot_product`, `VK_EXT_memory_budget` → `profiles/device/<name>.json` |
-| M2b | **Wedge feasibility** | Measure pinned H2D/D2H bandwidth (one 256 MB copy loop on transfer queue) ✓ `vulkan-llm-pcie`. Run llama.cpp (Vulkan) on 4090 with **Qwen3-30B-A3B Q4_K_M** at full VRAM and under a 16 GB cap (`-ngl 99` + `--n-cpu-moe` / `-ot exps=CPU`) at batch 1, batch 8–32, and prefill. Write the napkin model in RESULTS and **pick the M13 scenario** |
+| M2b | **Wedge feasibility** | Measure pinned H2D/D2H bandwidth (one 256 MB copy loop on transfer queue) ✓ `mafic-pcie`. Run llama.cpp (Vulkan) on 4090 with **Qwen3-30B-A3B Q4_K_M** at full VRAM and under a 16 GB cap (`-ngl 99` + `--n-cpu-moe` / `-ot exps=CPU`) at batch 1, batch 8–32, and prefill. Write the napkin model in RESULTS and **pick the M13 scenario** |
 | M3 | Subgroup-32 kernel + timers | GLSL toolchain in place; `subgroupAdd` reduction matches CPU; pipeline created with `requiredSubgroupSize = 32` (subgroup-size-control enabled); GPU timestamps around dispatch reported in ns |
 
 **Exit gate:** M1–M3 green and M2b written up before any GEMM work.
@@ -117,7 +117,7 @@ Refs: [workstreams/subgroup-wave32.md](workstreams/subgroup-wave32.md), [profili
 | ID | Milestone | Done when |
 |----|-----------|-----------|
 | M4 | Parametric GEMM + GEMV | FP16/FP32 tiled GEMM **and** a matrix-vector kernel (decode shape, M=1); correct vs CPU on the [Qwen3-30B-A3B shapes](#test-models); tiles/workgroup via spec constants |
-| M4a | **Autotune harness v1** | `cargo run -p vulkan-llm-tune -- --kernel gemm --grid small` sweeps ≤200 configs, writes `profiles/autotune/<device>.json` |
+| M4a | **Autotune harness v1** | `cargo run -p mafic-tune -- --kernel gemm --grid small` sweeps ≤200 configs, writes `profiles/autotune/<device>.json` |
 | M4b | Profile loader | Runtime picks best cached `(variant, params)` for `(device_fingerprint, kernel, dtype, shape bucket)`; falls back to YAML seed |
 | M5 | Roofline baseline | Top GEMM *and* GEMV config in [profiling/RESULTS.md](../profiling/RESULTS.md) as % of peak BW / FLOPs; bottleneck tagged |
 
@@ -315,23 +315,23 @@ Copy to issues or `.task.md` as you go.
 - [x] M2b wedge feasibility → M13 scenario locked (2026-11-28; CUDA baseline. Vulkan llama.cpp re-run still owed)
 - [x] M3 subgroup-32 reduction + GPU timestamps + GLSL toolchain (680M 2026-11-27; 4090 re-run pending)
 - [x] M4 GEMM/GEMV, FP16/FP32, spec-constant tiles (4090 2026-11-28; 680M re-run pending)
-- [x] M4a autotune v1: `vulkan-llm-tune`, profile DB v1 (4090 2026-11-28; 680M pending)
+- [x] M4a autotune v1: `mafic-tune`, profile DB v1 (4090 2026-11-28; 680M pending)
 - [x] M4b profile loader (2026-11-28) + M5 roofline (4090: 975 GB/s, 74.7 TFLOP/s measured)
 - [x] M6 op set + M6a gemv_q tuning + M7 executor + M8 GGUF/tokenizer: Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on the 4090 (2026-11-28)
 - [x] M9 parity vs llama.cpp: Qwen3-8B + Qwen3-Coder-30B-A3B, 3 prompts each, all pass on the 4090 (2026-11-28; 680M 8B run pending)
 - [x] M10 VRAM budget allocator (2026-11-28: MemoryTracker, VK_EXT_memory_budget, custom allocator)
 - [x] M11 block residency (2026-11-28: ResidencyPlan streams 9 expert layers from pinned host memory; 30B runs at a 16 GB cap)
 - [x] M12 copy/compute overlap (2026-11-28: transfer-queue copies + timeline semaphores, evenly spread streamed layers; 30B prefill at 16 GB 1196 → 2984 tok/s)
-- [x] Multi-sequence batched decode (2026-11-28: n_seq KV regions, prefill_multi / decode_batch, vulkan-llm-batched)
+- [x] Multi-sequence batched decode (2026-11-28: n_seq KV regions, prefill_multi / decode_batch, mafic-batched)
 - [x] M13 wedge benchmark, **closed 2026-11-29** ([profiling/m13-sweep](../profiling/m13-sweep/README.md)). Built from multi-sequence decode, per-expert residency, f16 KV + 2048-token chunks, async swaps, and the prefill GEMM rewrite. Compared at a matched 16 GB peak against the best fitting llama.cpp CUDA config per row, at any ubatch up to 4096 (`-ncmoe` 14–24). Prefill is **15.0 / 3.14 / 3.02 / 2.01 / 1.66×** at B=1/8/16/32/64 (target ≥ 1.5× met in every row). Decode is **1.51 / 1.31 / 1.23 / 5.3 / 5.1×**; best over all B is 1215 vs 282 tok/s = **4.3×** (target ≥ 1.3× met). Before the GEMM rewrite, llama.cpp at ub 4096 had cut B=64 prefill to 1.03×.
-- [x] M14 serve (2026-12-03): `vulkan-llm-serve`, OpenAI `/v1/chat/completions` + `/v1/completions` with SSE streaming, chat template from GGUF metadata (minijinja), continuous batching over the session's sequence slots, host sampling
-- [x] M15 repro bundle (2026-12-03): `repro/run.sh` / `repro/run.ps1` → `vulkan-llm-repro`. Models are pinned by HF revision + SHA-256 in `repro/manifest.json`, together with the profile DB and the expected tok/s bands per device slug (4090 recorded, ±15%: the 30B suite drifts up to 12% between sessions). It runs a batched verify + `vulkan-llm-batched` × 3 per suite. Tested end to end on Windows; Linux is type-checked only (`cargo check --target x86_64-unknown-linux-gnu`), not yet run. The external-reader exit gate is still open.
+- [x] M14 serve (2026-12-03): `mafic-serve`, OpenAI `/v1/chat/completions` + `/v1/completions` with SSE streaming, chat template from GGUF metadata (minijinja), continuous batching over the session's sequence slots, host sampling
+- [x] M15 repro bundle (2026-12-03): `repro/run.sh` / `repro/run.ps1` → `mafic-repro`. Models are pinned by HF revision + SHA-256 in `repro/manifest.json`, together with the profile DB and the expected tok/s bands per device slug (4090 recorded, ±15%: the 30B suite drifts up to 12% between sessions). It runs a batched verify + `mafic-batched` × 3 per suite. Tested end to end on Windows; Linux is type-checked only (`cargo check --target x86_64-unknown-linux-gnu`), not yet run. The external-reader exit gate is still open.
 - [ ] M16 consumer cards day 1 (retargeted 2026-12-03 from W7800/W7900). **Prep done 2026-12-04, no AMD or Intel run yet.**
   - `repro/run.sh --bringup` does the day-1 checklist in one command: smoke, dossier, tune, validation pass, parity on both paths, then the suites (recording a band).
   - Pipelines check shared memory (SPIR-V reflection with the real spec constants) and subgroup pinning.
   - The GEMV x chunk and the prefill-attention KV tile shrink to fit 32 KiB devices (the 680M).
   - Allocation size is checked. Verified on the 4090 by emulating 32 KiB / 2 GiB limits.
-  - Owed: running it on the 680M, a mid-range AMD RDNA card and an Intel Arc. `VULKAN_LLM_PREFER_VENDOR` accepts `intel` / `8086` (added 2026-12-08). The W7900 run moves to R4.
+  - Owed: running it on the 680M, a mid-range AMD RDNA card and an Intel Arc. `MAFIC_PREFER_VENDOR` accepts `intel` / `8086` (added 2026-12-08). The W7900 run moves to R4.
 - [ ] **Public write-up: our numbers vs CUDA** (added 2026-12-03; write once the M16 numbers are in). One post, linked from the README, for the v1.0 "strangers run your binary without CUDA" signal:
   - **Headline:** the M13 result. Qwen3-30B-A3B under a 16 GB cap vs the best fitting llama.cpp CUDA config per row (prefill 1.66–15×, decode 1.23–5.3×, best decode 4.3×), with charts.
   - **Same binary on other vendors:** M16 rows for the RX 9060 XT 16GB, the Intel Arc and the 680M (8B and 30B-A3B tok/s at each card's real VRAM), next to the 4090.

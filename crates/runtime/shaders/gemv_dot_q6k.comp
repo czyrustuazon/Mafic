@@ -1,0 +1,5 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Int8 MoE GEMV for q6k weights; body in gemv_dot.glsl.
+#define QTYPE 14
+#include "gemv_dot.glsl"

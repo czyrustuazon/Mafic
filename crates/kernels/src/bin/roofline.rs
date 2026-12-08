@@ -2,14 +2,14 @@
 //! runs the tuned (M4b profile) GEMV and GEMM over the Qwen3-30B-A3B shapes and reports
 //! each as % of its attainable roof, tagged memory- or math-bound.
 //!
-//! Usage: `vulkan-llm-roofline [--runs K] [--wtype f16|f32|all]`
+//! Usage: `mafic-roofline [--runs K] [--wtype f16|f32|all]`
 
 use anyhow::{bail, Context, Result};
-use vulkan_llm_kernels::profile::KernelProfiles;
-use vulkan_llm_kernels::roofline::{measure_peaks, measure_pinned_read_bandwidth, place};
-use vulkan_llm_kernels::shapes::{PREFILL_M, QWEN3_30B_A3B};
-use vulkan_llm_kernels::{run_gemm, run_gemv, Check, WeightType};
-use vulkan_llm_runtime::DeviceContext;
+use mafic_kernels::profile::KernelProfiles;
+use mafic_kernels::roofline::{measure_peaks, measure_pinned_read_bandwidth, place};
+use mafic_kernels::shapes::{PREFILL_M, QWEN3_30B_A3B};
+use mafic_kernels::{run_gemm, run_gemv, Check, WeightType};
+use mafic_runtime::DeviceContext;
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
@@ -30,7 +30,7 @@ fn main() -> Result<()> {
                 }
             }
             "-h" | "--help" => {
-                println!("usage: vulkan-llm-roofline [--runs K] [--wtype f16|f32|all]");
+                println!("usage: mafic-roofline [--runs K] [--wtype f16|f32|all]");
                 return Ok(());
             }
             other => bail!("unknown argument {other:?}"),
@@ -46,7 +46,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let peaks = measure_peaks(&ctx)?;
-    println!("vulkan-llm M5 roofline — {}", ctx.device_name().to_string_lossy());
+    println!("mafic M5 roofline — {}", ctx.device_name().to_string_lossy());
     println!(
         "  measured peaks: DRAM read {:.0} GB/s, FP32 FMA {:.1} TFLOP/s (ridge {:.1} FLOP/B)",
         peaks.read_gbps,

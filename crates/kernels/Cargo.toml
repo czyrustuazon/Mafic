@@ -1,18 +1,18 @@
 [package]
-name = "vulkan-llm-kernels"
+name = "mafic-kernels"
 version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "vulkan-llm-matmul"
+name = "mafic-matmul"
 path = "src/bin/matmul.rs"
 
 [[bin]]
-name = "vulkan-llm-roofline"
+name = "mafic-roofline"
 path = "src/bin/roofline.rs"
 
 [[bin]]
-name = "vulkan-llm-gemmq"
+name = "mafic-gemmq"
 path = "src/bin/gemmq.rs"
 
 [dependencies]
@@ -22,4 +22,4 @@ env_logger.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-vulkan-llm-runtime = { path = "../runtime" }
+mafic-runtime = { path = "../runtime" }

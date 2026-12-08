@@ -1,14 +1,14 @@
 //! M4: GEMV + GEMM over the Qwen3-30B-A3B weight shapes, checked against the CPU and timed
 //! with GPU timestamps.
 //!
-//! Usage: `vulkan-llm-matmul [--kernel gemv|gemm|all] [--wtype f32|f16|all] [--runs K]
+//! Usage: `mafic-matmul [--kernel gemv|gemm|all] [--wtype f32|f16|all] [--runs K]
 //!         [--m M] [--wg N] [--rows R] [--tile BM,BN,BK,TM,TN] [--skip-lm-head]`
 
 use anyhow::{bail, Context, Result};
-use vulkan_llm_kernels::shapes::{PREFILL_M, QWEN3_30B_A3B};
-use vulkan_llm_kernels::profile::KernelProfiles;
-use vulkan_llm_kernels::{run_gemm, run_gemv, Check, GemmConfig, GemvConfig, MatmulRun, WeightType};
-use vulkan_llm_runtime::{validation_issue_count, DeviceContext};
+use mafic_kernels::shapes::{PREFILL_M, QWEN3_30B_A3B};
+use mafic_kernels::profile::KernelProfiles;
+use mafic_kernels::{run_gemm, run_gemv, Check, GemmConfig, GemvConfig, MatmulRun, WeightType};
+use mafic_runtime::{validation_issue_count, DeviceContext};
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -61,7 +61,7 @@ fn main() -> Result<()> {
             "--tuned" => tuned = true,
             "-h" | "--help" => {
                 println!(
-                    "usage: vulkan-llm-matmul [--kernel gemv|gemm|all] [--wtype f32|f16|all] \
+                    "usage: mafic-matmul [--kernel gemv|gemm|all] [--wtype f32|f16|all] \
                      [--runs K] [--m M] [--wg N] [--rows R] [--tile BM,BN,BK,TM,TN] [--skip-lm-head] \
                      [--tuned (per-shape configs from profiles/autotune; overrides --wg/--rows/--tile)]"
                 );
@@ -87,7 +87,7 @@ fn main() -> Result<()> {
         );
     }
 
-    println!("vulkan-llm M4 matmul — Qwen3-30B-A3B shapes");
+    println!("mafic M4 matmul — Qwen3-30B-A3B shapes");
     println!("  device: {device}");
     println!(
         "  {:<4} {:<3} {:<22} {:>5} {:>7} {:>5} {:<14} {:>10} {:>9} {:>8} {:>6}",
@@ -161,7 +161,7 @@ fn main() -> Result<()> {
     if validation {
         println!("  validation: on, {issues} issue(s)");
     } else {
-        println!("  validation: off (set VULKAN_LLM_VALIDATION=1)");
+        println!("  validation: off (set MAFIC_VALIDATION=1)");
     }
 
     let failed = results.iter().filter(|r| !r.ok()).count();

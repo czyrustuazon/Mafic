@@ -10,14 +10,14 @@ use anyhow::Result;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use vulkan_llm_runtime::{shader, DeviceContext};
+use mafic_runtime::{shader, DeviceContext};
 
 use crate::matmul::{GemmConfig, GemvConfig, WeightType};
 use crate::quant::QType;
 use crate::profile_db::{Entry, ProfileDb, Shape};
 
 /// Env var overriding the directory that holds `<slug>.json` profiles.
-pub const PROFILE_DIR_ENV: &str = "VULKAN_LLM_PROFILE_DIR";
+pub const PROFILE_DIR_ENV: &str = "MAFIC_PROFILE_DIR";
 
 pub fn gemv_params(c: &GemvConfig) -> BTreeMap<String, u32> {
     BTreeMap::from([("wg_size".into(), c.wg_size), ("rows".into(), c.rows)])
@@ -81,7 +81,7 @@ impl KernelProfiles {
         Self::default()
     }
 
-    /// `$VULKAN_LLM_PROFILE_DIR/<slug>.json`, else `<workspace>/profiles/autotune/<slug>.json`.
+    /// `$MAFIC_PROFILE_DIR/<slug>.json`, else `<workspace>/profiles/autotune/<slug>.json`.
     pub fn default_path(ctx: &DeviceContext) -> PathBuf {
         let dir = std::env::var_os(PROFILE_DIR_ENV).map(PathBuf::from).unwrap_or_else(|| {
             let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

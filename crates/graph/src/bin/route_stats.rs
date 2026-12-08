@@ -14,16 +14,16 @@
 //! `--cal-file` / `--eval-file` give the two prompt sets disjoint text (windows at stride npp);
 //! the default for both is parity/prompt3.txt (overlapping windows: optimistic).
 //!
-//! Usage: vulkan-llm-route-stats --model M [--ncal 16] [--neval 16] [--npp 128] [--ntg 64]
+//! Usage: mafic-route-stats --model M [--ncal 16] [--neval 16] [--npp 128] [--ntg 64]
 //!        [--streamed 12] [--cal-file F] [--eval-file F]
 
 use anyhow::{bail, Context, Result};
 
-use vulkan_llm_gguf::tokenizer::Tokenizer;
-use vulkan_llm_gguf::GgufFile;
-use vulkan_llm_graph::{argmax, Model, ModelConfig, Session, SessionConfig};
-use vulkan_llm_kernels::profile::KernelProfiles;
-use vulkan_llm_runtime::DeviceContext;
+use mafic_gguf::tokenizer::Tokenizer;
+use mafic_gguf::GgufFile;
+use mafic_graph::{argmax, Model, ModelConfig, Session, SessionConfig};
+use mafic_kernels::profile::KernelProfiles;
+use mafic_runtime::DeviceContext;
 
 const TEXT: &str = include_str!("../../../../parity/prompt3.txt");
 
@@ -54,7 +54,7 @@ fn main() -> Result<()> {
     }
     let tok = Tokenizer::from_gguf(&gguf)?;
     // A prompt set: from a file, disjoint windows (stride npp); else overlapping windows of
-    // the built-in text (stride 17, like vulkan-llm-batched).
+    // the built-in text (stride 17, like mafic-batched).
     let load = |f: &Option<String>| -> Result<(Vec<u32>, usize)> {
         Ok(match f {
             Some(p) => (tok.encode(&std::fs::read_to_string(p).with_context(|| format!("read {p}"))?, false), npp),

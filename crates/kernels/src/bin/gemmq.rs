@@ -7,13 +7,13 @@
 //!
 //! GEMMQ_NOCHECK=1 skips the error check (kernel experiments).
 //!
-//! Usage: vulkan-llm-gemmq [--m 512] [--runs 20] [--filter SUBSTR] [--scalar]
+//! Usage: mafic-gemmq [--m 512] [--runs 20] [--filter SUBSTR] [--scalar]
 
 use anyhow::{bail, ensure, Context, Result};
-use vulkan_llm_kernels::ops::{moe_group_words, GemvConfigs, Ops};
-use vulkan_llm_kernels::quant::{random_weights, QType};
-use vulkan_llm_kernels::reference::test_values;
-use vulkan_llm_runtime::{AsRange, DescriptorArena, DeviceBuffer, DeviceContext, Recorder, Submitter};
+use mafic_kernels::ops::{moe_group_words, GemvConfigs, Ops};
+use mafic_kernels::quant::{random_weights, QType};
+use mafic_kernels::reference::test_values;
+use mafic_runtime::{AsRange, DescriptorArena, DeviceBuffer, DeviceContext, Recorder, Submitter};
 
 /// (label, type, n, k, experts; 0 = dense). Grouped shapes route each of `m` tokens to 8 of
 /// `experts` experts (m·8 slots).

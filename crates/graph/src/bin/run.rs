@@ -1,18 +1,18 @@
 //! M8 end-to-end: load a Qwen3 / Qwen3-MoE GGUF, tokenize a prompt, prefill, then greedy
 //! decode with streaming output.
 //!
-//! Usage: `vulkan-llm-run --model <file.gguf> [--prompt <text>] [--chat] [-n <tokens>]
+//! Usage: `mafic-run --model <file.gguf> [--prompt <text>] [--chat] [-n <tokens>]
 //!         [--ctx <len>] [--batch <prefill chunk>] [--ids] [--no-tuned]`
 
 use anyhow::{bail, Context, Result};
 use std::io::Write;
 use std::time::Instant;
 
-use vulkan_llm_gguf::tokenizer::Tokenizer;
-use vulkan_llm_gguf::GgufFile;
-use vulkan_llm_graph::{argmax, Model, Session, SessionConfig};
-use vulkan_llm_kernels::profile::KernelProfiles;
-use vulkan_llm_runtime::{validation_issue_count, DeviceContext};
+use mafic_gguf::tokenizer::Tokenizer;
+use mafic_gguf::GgufFile;
+use mafic_graph::{argmax, Model, Session, SessionConfig};
+use mafic_kernels::profile::KernelProfiles;
+use mafic_runtime::{validation_issue_count, DeviceContext};
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -42,10 +42,10 @@ fn main() -> Result<()> {
             "--no-tuned" => tuned = false,
             "--profile" => profile = true,
             "--bench" => bench = value()?.parse()?,
-            "--vram-budget" => vram_budget = Some(vulkan_llm_runtime::parse_size(&value()?)?),
+            "--vram-budget" => vram_budget = Some(mafic_runtime::parse_size(&value()?)?),
             "-h" | "--help" => {
                 println!(
-                    "usage: vulkan-llm-run --model <file.gguf> [--prompt <text>] [--chat] [-n N] \
+                    "usage: mafic-run --model <file.gguf> [--prompt <text>] [--chat] [-n N] \
                      [--ctx LEN] [--batch N] [--ids] [--top K] [--no-tuned] [--profile] [--bench N] [--vram-budget SIZE]"
                 );
                 return Ok(());
@@ -62,7 +62,7 @@ fn main() -> Result<()> {
         // block = non-thinking mode; Qwen3-Coder has no think block.
         let thinks = gguf
             .get("tokenizer.chat_template")
-            .and_then(vulkan_llm_gguf::Value::as_str)
+            .and_then(mafic_gguf::Value::as_str)
             .is_some_and(|t| t.contains("<think>"));
         let think = if thinks { "<think>\n\n</think>\n\n" } else { "" };
         format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n{think}")
@@ -80,7 +80,7 @@ fn main() -> Result<()> {
     }
     let profiles = if tuned { KernelProfiles::load_for(&ctx)? } else { KernelProfiles::empty() };
     let t_load = Instant::now();
-    let reserve = Session::vram_estimate(&vulkan_llm_graph::ModelConfig::from_gguf(&gguf)?, &cfg);
+    let reserve = Session::vram_estimate(&mafic_graph::ModelConfig::from_gguf(&gguf)?, &cfg);
     let model = Model::load(&ctx, &gguf, reserve)?;
     let load_s = t_load.elapsed().as_secs_f64();
     let c = &model.cfg;

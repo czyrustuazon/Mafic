@@ -5,7 +5,7 @@
 //! Callers insert `rec.barrier()` between dependent ops.
 
 use anyhow::{ensure, Context, Result};
-use vulkan_llm_runtime::{
+use mafic_runtime::{
     shader, shared_memory_bytes, AsRange, BufferRange, DescriptorArena, DeviceBuffer, DeviceContext, KernelDesc, MemClass, Pipeline,
     Recorder, SUBGROUP_SIZE,
 };
@@ -117,6 +117,14 @@ pub const GEMV_NCOL: u32 = 4;
 /// Dense GEMVs over several columns use [`GEMV_NCOL`] columns per workgroup only when the
 /// weights are at least this large (well beyond the 4090's 72 MB L2).
 pub const GEMV_MULTI_MIN_BYTES: u64 = 128 << 20;
+/// Int8 MoE GEMV (`gemv_dot.glsl`): slots per expert tile, workgroup size, rows per lane,
+/// push constants (n, k, x_div, use_ids, accumulate, use_map, cols, grouped).
+pub const DOT_NCOL: u32 = 8;
+const DOT_WG: u32 = 128;
+/// Rows per lane [Q4_K, Q6_K] (30B B=8 on the 4090: Q4_K gate|up 7.7 → 4.3 ms going 1 → 2,
+/// Q6_K down 2.2 → 1.6 ms going 2 → 1). MAFIC_DOT_RPL overrides both.
+const DOT_ROWS_PER_LANE: [u32; 2] = [2, 1];
+const DOT_PUSH_BYTES: u32 = 36;
 /// `gemm_q_*` / `gemm_qcm_*` interface: bindings W, A, C, G, Map, Part; push m, n, k, x_div,
 /// grouped, accumulate, use_map, ksplit (the scalar GEMM ignores Part and ksplit).
 const GEMM_BUFFERS: u32 = 6;
@@ -129,7 +137,7 @@ const SPLITK_TARGET_WGS: u32 = 256;
 /// Split-K partials scratch, owned by [`Ops`] (counted in the session's VRAM estimate).
 pub const SPLITK_SCRATCH_BYTES: u64 = 8 << 20;
 /// Caps the K split (1 disables split-K; experiments).
-const SPLITK_ENV: &str = "VULKAN_LLM_SPLITK";
+const SPLITK_ENV: &str = "MAFIC_SPLITK";
 
 /// M13 expert residency for one MoE projection pass (shaders/emap.glsl): `map` holds the
 /// layer's `n_expert` u32 entries (index in the bound weights, bit 31 = cold) and `pass`
@@ -216,6 +224,9 @@ pub struct Ops<'a> {
     /// split-K], when the device has cooperative matrices; used instead of `gemm_q`.
     gemm_cm: Option<[[Pipeline<'a>; 3]; 3]>,
     moe_group: Pipeline<'a>,
+    /// Int8 MoE GEMV ([`Ops::gemv_dot_grouped`]) on devices with accelerated 4×8-bit dot
+    /// products: `quant_q8`, the [Q4_K, Q6_K] GEMVs, and their rows per lane.
+    gemv_dot: Option<(Pipeline<'a>, [Pipeline<'a>; 2], [u32; 2])>,
     /// KV kernels use an f16 cache ([`Ops::enable_kv_f16`]).
     kv_f16: bool,
     /// Dense split-K for the tensor-core GEMM: reduce kernel, partials scratch (tensor-core
@@ -324,6 +335,19 @@ impl<'a> Ops<'a> {
                 None
             },
             moe_group: pipeline(ctx, "moe_group", 2, 16, &[], false, 1024)?,
+            gemv_dot: if ctx.int_dot4x8 {
+                let env_rpl: Option<u32> = std::env::var("MAFIC_DOT_RPL").ok().and_then(|v| v.parse().ok());
+                // MAFIC_DOT_XLO=0: q plane only (llama.cpp q8_1 precision; A/B).
+                let xlo: u32 = std::env::var("MAFIC_DOT_XLO").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+                let rpl = DOT_ROWS_PER_LANE.map(|r| env_rpl.unwrap_or(r));
+                let p = |name: &str, rpl: u32| {
+                    let spec = [(0, DOT_WG), (1, rpl), (2, DOT_NCOL), (3, xlo)];
+                    pipeline(ctx, name, GEMV_BUFFERS, DOT_PUSH_BYTES, &spec, true, DOT_WG)
+                };
+                Some((pipeline(ctx, "quant_q8", 4, 16, &[], true, 256)?, [p("gemv_dot_q4k", rpl[0])?, p("gemv_dot_q6k", rpl[1])?], rpl))
+            } else {
+                None
+            },
             kv_f16: false,
             splitk_reduce: ew("splitk_reduce", 2, 12)?,
             splitk_buf: if ctx.coopmat_f16 {
@@ -478,6 +502,71 @@ impl<'a> Ops<'a> {
         ensure!(experts >= 1 && experts <= 256, "gemv_grouped: 1..=256 experts");
         let grid_y = moe_tile_cap(slots, experts, GEMV_NCOL);
         self.gemv_dispatch(rec, arena, q, w, x, xin, y, Some(grp), emap, n, k, slots, x_div, accumulate, true, experts, grid_y)
+    }
+
+    /// Whether the int8 MoE GEMV ([`Self::quant_q8`] + [`Self::gemv_dot_grouped`]) is available.
+    pub fn has_gemv_dot(&self) -> bool {
+        self.gemv_dot.is_some()
+    }
+
+    /// Quantize `rows` activation rows of `k` values (after `xin`) to int8 for
+    /// [`Self::gemv_dot_grouped`]: `qs` gets k bytes per row ([`q8_bytes`]), `ds` a (scale, Σx)
+    /// f32 pair per 32 values ([`q8_scale_bytes`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn quant_q8(&self, rec: &mut Recorder, arena: &mut DescriptorArena, x: BufferRange, xin: XIn, qs: BufferRange, ds: BufferRange, rows: u32, k: u32) -> Result<()> {
+        let Some((p, ..)) = &self.gemv_dot else { anyhow::bail!("quant_q8: no int8 dot product on this device") };
+        ensure!(k as usize % QK == 0, "quant_q8: K={k} must be a multiple of {QK}");
+        let (mode, g, eps) = match xin {
+            XIn::Plain => (0u32, x, 0f32),
+            XIn::RmsNorm { weight, eps } => (1, weight, eps),
+            XIn::SwiGlu => (2, x, 0.0),
+        };
+        let set = arena.bind(p, &[x, g, qs, ds])?;
+        rec.dispatch(p, set, [rows, 1, 1], &push(&[k, mode, eps.to_bits(), rows]))
+    }
+
+    /// Int8 MoE GEMV over slots grouped by expert ([`Self::moe_group_dot`], tiles of
+    /// [`DOT_NCOL`] slots): `y[s] (+)= W[e(s)] · x[s / x_div]` with x from [`Self::quant_q8`].
+    /// Each weight block is unpacked once per tile; every slot of the tile costs only packed
+    /// int8 dot products. Not bit-exact (x is rounded to int8 per 32 values, as llama.cpp's
+    /// mmvq does): tensor-core sessions only. Q4_K and Q6_K weights.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_dot_grouped(
+        &self,
+        rec: &mut Recorder,
+        arena: &mut DescriptorArena,
+        q: QType,
+        w: BufferRange,
+        xq: (BufferRange, BufferRange),
+        y: BufferRange,
+        groups: (BufferRange, u32),
+        emap: Option<EMap>,
+        n: u32,
+        k: u32,
+        slots: u32,
+        x_div: u32,
+        accumulate: bool,
+    ) -> Result<()> {
+        let Some((_, pipes, rpl)) = &self.gemv_dot else { anyhow::bail!("gemv_dot: no int8 dot product on this device") };
+        ensure!(k as usize % QK == 0, "gemv_dot: K={k} must be a multiple of {QK}");
+        ensure!(x_div >= 1 && slots >= 1, "gemv_dot: bad slots/x_div");
+        let (grp, experts) = groups;
+        ensure!(experts >= 1 && experts <= 256, "gemv_dot: 1..=256 experts");
+        let (ti, items) = match q {
+            QType::Q4K => (0, k / QK as u32 * 4),
+            QType::Q6K => (1, k / QK as u32 * 8),
+            QType::F32 => anyhow::bail!("gemv_dot: quantized weights only"),
+        };
+        // Rows side by side per subgroup: 32 / (largest power of two ≤ 32 dividing items).
+        let rsg = 32 / (items & items.wrapping_neg()).min(32);
+        let (p, rpl) = (&pipes[ti], rpl[ti]);
+        let rows_per_wg = DOT_WG / SUBGROUP_SIZE * rsg * rpl;
+        let (xs, ds) = xq;
+        let set = arena.bind(p, &[w, xs, y, grp, ds, emap.map_or(w, |m| m.map)])?;
+        // The residual plane follows the q plane of the slots / x_div quantized rows.
+        let lo4 = slots / x_div * (k / 16);
+        let pc = [n, k, x_div, 0, accumulate as u32, emap.map_or(0, |m| m.pass as u32), slots, experts, lo4];
+        rec.dispatch(p, set, [n.div_ceil(rows_per_wg), moe_tile_cap(slots, experts, DOT_NCOL), 1], &push(&pc))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -935,6 +1024,11 @@ impl<'a> Ops<'a> {
         self.moe_group_bm(rec, arena, ids, grp, slots, n_expert, GEMV_NCOL)
     }
 
+    /// [`Self::moe_group`] with tiles of [`DOT_NCOL`] slots, for [`Self::gemv_dot_grouped`].
+    pub fn moe_group_dot(&self, rec: &mut Recorder, arena: &mut DescriptorArena, ids: BufferRange, grp: BufferRange, slots: u32, n_expert: u32) -> Result<()> {
+        self.moe_group_bm(rec, arena, ids, grp, slots, n_expert, DOT_NCOL)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn moe_group_bm(&self, rec: &mut Recorder, arena: &mut DescriptorArena, ids: BufferRange, grp: BufferRange, slots: u32, n_expert: u32, bm: u32) -> Result<()> {
         ensure!(n_expert <= 256, "moe_group: at most 256 experts");
@@ -967,9 +1061,19 @@ fn moe_tile_cap(slots: u32, n_expert: u32, bm: u32) -> u32 {
     slots.div_ceil(bm) + n_expert
 }
 
+/// Bytes of [`Ops::quant_q8`]'s int8 planes (q and residual) for `rows` rows of `k`.
+pub fn q8_bytes(rows: u32, k: u32) -> u64 {
+    2 * rows as u64 * k as u64
+}
+
+/// Bytes of [`Ops::quant_q8`]'s (scale, Σx) pairs for `rows` rows of `k`.
+pub fn q8_scale_bytes(rows: u32, k: u32) -> u64 {
+    rows as u64 * (k as u64 / 32) * 8
+}
+
 /// u32 words of the [`Ops::moe_group`] output buffer.
 pub fn moe_group_words(slots: u32, n_expert: u32) -> u64 {
-    // Sized for the smallest tile height (the grouped GEMV), which needs the most.
-    let bm = GEMM_Q_GROUPED.bm.min(GEMM_CM_GROUPED.bm).min(GEMV_NCOL);
+    // Sized for the smallest tile height (the grouped GEMVs), which needs the most.
+    let bm = GEMM_Q_GROUPED.bm.min(GEMM_CM_GROUPED.bm).min(GEMV_NCOL).min(DOT_NCOL);
     2 * n_expert as u64 + slots as u64 + moe_tile_cap(slots, n_expert, bm) as u64
 }

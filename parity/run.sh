@@ -8,7 +8,7 @@
 set -euo pipefail
 model=$1 cuda=$2 cpu=$3; shift 3
 here=$(cd "$(dirname "$0")" && pwd)
-bin="$here/../target/release/vulkan-llm-parity"
+bin="$here/../target/release/mafic-parity"
 out=${OUT:-$here/out/$(basename "$model" .gguf)}
 mkdir -p "$out"
 status=0

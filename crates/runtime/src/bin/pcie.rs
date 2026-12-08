@@ -1,9 +1,9 @@
 //! M2b: pinned host↔device copy bandwidth (transfer queue vs compute queue).
 //!
-//! Usage: `vulkan-llm-pcie [--mib <size>] [--runs <k>]` (default 256 MiB × 10)
+//! Usage: `mafic-pcie [--mib <size>] [--runs <k>]` (default 256 MiB × 10)
 
 use anyhow::{bail, Context, Result};
-use vulkan_llm_runtime::{run_copy_bandwidth, validation_issue_count, DeviceContext};
+use mafic_runtime::{run_copy_bandwidth, validation_issue_count, DeviceContext};
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -17,7 +17,7 @@ fn main() -> Result<()> {
             "--mib" => mib = value()?.parse()?,
             "--runs" => runs = value()?.parse()?,
             "-h" | "--help" => {
-                println!("usage: vulkan-llm-pcie [--mib <size>] [--runs <k>]");
+                println!("usage: mafic-pcie [--mib <size>] [--runs <k>]");
                 return Ok(());
             }
             other => bail!("unknown argument {other:?}"),
@@ -31,7 +31,7 @@ fn main() -> Result<()> {
     drop(ctx);
     let issues = validation_issue_count();
 
-    println!("vulkan-llm M2b copy bandwidth");
+    println!("mafic M2b copy bandwidth");
     println!("  device:        {device}");
     println!(
         "  buffers:       {mib} MiB, host memory type {}, device memory type {}",
@@ -56,7 +56,7 @@ fn main() -> Result<()> {
     if validation {
         println!("  validation:    on, {issues} issue(s)");
     } else {
-        println!("  validation:    off (set VULKAN_LLM_VALIDATION=1)");
+        println!("  validation:    off (set MAFIC_VALIDATION=1)");
     }
     if !report.roundtrip_ok {
         bail!("round-trip copy mismatch");

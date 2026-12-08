@@ -2,7 +2,7 @@
 //! its workgroup/rows configs the same way it sweeps the f16/f32 GEMV.
 
 use anyhow::{Context, Result};
-use vulkan_llm_runtime::{
+use mafic_runtime::{
     shader, AsRange, DescriptorArena, DeviceBuffer, DeviceContext, KernelDesc, Pipeline,
     Recorder, Submitter, SUBGROUP_SIZE,
 };

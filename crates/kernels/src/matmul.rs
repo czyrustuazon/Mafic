@@ -3,7 +3,7 @@
 //! times the dispatch with GPU timestamps and checks the result against the CPU.
 
 use anyhow::{ensure, Context, Result};
-use vulkan_llm_runtime::{
+use mafic_runtime::{
     shader, ComputeKernel, DeviceBuffer, DeviceContext, GpuBuffer, KernelDesc, Submitter,
     SUBGROUP_SIZE,
 };

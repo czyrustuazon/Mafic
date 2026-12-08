@@ -1,22 +1,22 @@
 [package]
-name = "vulkan-llm-runtime"
+name = "mafic-runtime"
 version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "vulkan-llm-smoke"
+name = "mafic-smoke"
 path = "src/bin/smoke.rs"
 
 [[bin]]
-name = "vulkan-llm-dossier"
+name = "mafic-dossier"
 path = "src/bin/dossier.rs"
 
 [[bin]]
-name = "vulkan-llm-reduce"
+name = "mafic-reduce"
 path = "src/bin/reduce.rs"
 
 [[bin]]
-name = "vulkan-llm-pcie"
+name = "mafic-pcie"
 path = "src/bin/pcie.rs"
 
 [dependencies]
