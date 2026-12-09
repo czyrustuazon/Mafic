@@ -609,7 +609,7 @@ impl<'a> Recorder<'a> {
         let device = &self.ctx.device;
         submit_cmd(self.ctx, self.ctx.compute_queue, self.cmd, self.pending_wait.take(), None, self.fence)?;
         unsafe {
-            device.wait_for_fences(&[self.fence], true, u64::MAX)?;
+            self.ctx.wait_fence(self.fence, "compute submission")?;
             device.reset_fences(&[self.fence])?;
             if self.queries == vk::QueryPool::null() {
                 return Ok(None);
@@ -695,13 +695,7 @@ impl<'a> Timeline<'a> {
 
     /// Block the host until the semaphore reaches `value`.
     pub fn wait(&self, value: u64) -> Result<()> {
-        let (sems, vals) = ([self.sem], [value]);
-        unsafe {
-            self.ctx
-                .device
-                .wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), u64::MAX)?
-        };
-        Ok(())
+        self.ctx.wait_semaphore(self.sem, value, "timeline wait")
     }
 
     /// The value the semaphore has reached (non-blocking).

@@ -117,7 +117,7 @@ pub fn run_vector_add_smoke(ctx: &DeviceContext) -> Result<SmokeResult> {
             &[vk::SubmitInfo::default().command_buffers(&[cmd_buf])],
             fence,
         )?;
-        device.wait_for_fences(&[fence], true, u64::MAX)?;
+        ctx.wait_fence(fence, "smoke dispatch")?;
     }
 
     let first_values = {

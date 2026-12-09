@@ -740,7 +740,7 @@ impl<'a> Submitter<'a> {
                 &[vk::SubmitInfo2::default().command_buffer_infos(&cmds)],
                 self.fence,
             )?;
-            device.wait_for_fences(&[self.fence], true, u64::MAX)?;
+            self.ctx.wait_fence(self.fence, "timed dispatch")?;
             device.reset_fences(&[self.fence])?;
 
             let mut stamps = [0u64; 2];
@@ -779,7 +779,7 @@ impl<'a> Submitter<'a> {
                 &[vk::SubmitInfo2::default().command_buffer_infos(&cmds)],
                 self.fence,
             )?;
-            device.wait_for_fences(&[self.fence], true, u64::MAX)?;
+            self.ctx.wait_fence(self.fence, "upload/download")?;
             device.reset_fences(&[self.fence])?;
         }
         Ok(())

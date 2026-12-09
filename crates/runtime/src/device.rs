@@ -415,6 +415,54 @@ struct PDScore {
     queue_families: Vec<vk::QueueFamilyProperties>,
 }
 
+/// Seconds a host wait on GPU work may take before it fails as a hang (default 120).
+pub const GPU_TIMEOUT_ENV: &str = "MAFIC_GPU_TIMEOUT";
+const GPU_TIMEOUT_DEFAULT_S: f64 = 120.0;
+
+/// The wait deadline in ns, from [`GPU_TIMEOUT_ENV`] (read once).
+pub fn gpu_timeout_ns() -> u64 {
+    static NS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *NS.get_or_init(|| {
+        let s = std::env::var(GPU_TIMEOUT_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(GPU_TIMEOUT_DEFAULT_S);
+        (s * 1e9) as u64
+    })
+}
+
+/// Turn a failed wait into an error that says what likely happened.
+fn wait_error(r: vk::Result, what: &str) -> anyhow::Error {
+    let secs = gpu_timeout_ns() as f64 / 1e9;
+    match r {
+        vk::Result::TIMEOUT => anyhow::anyhow!(
+            "GPU {what} did not finish within {secs} s: the GPU hung, or the OS reset it \
+             (Windows TDR: one submission over ~2 s). If the work is legitimately this long, \
+             raise {GPU_TIMEOUT_ENV} (seconds)"
+        ),
+        vk::Result::ERROR_DEVICE_LOST => anyhow::anyhow!(
+            "GPU device lost during {what}: the GPU hung or was reset (Windows TDR), or the driver crashed"
+        ),
+        other => anyhow::anyhow!("waiting for GPU {what}: {other}"),
+    }
+}
+
+impl DeviceContext {
+    /// Wait for `fence`, failing after [`gpu_timeout_ns`] instead of blocking forever:
+    /// after a GPU reset some drivers never signal and never report device loss.
+    pub fn wait_fence(&self, fence: vk::Fence, what: &str) -> Result<()> {
+        unsafe { self.device.wait_for_fences(&[fence], true, gpu_timeout_ns()) }.map_err(|r| wait_error(r, what))
+    }
+
+    /// Wait until timeline `sem` reaches `value`, with the same deadline as [`Self::wait_fence`].
+    pub fn wait_semaphore(&self, sem: vk::Semaphore, value: u64, what: &str) -> Result<()> {
+        let (sems, vals) = ([sem], [value]);
+        let info = vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals);
+        unsafe { self.device.wait_semaphores(&info, gpu_timeout_ns()) }.map_err(|r| wait_error(r, what))
+    }
+}
+
 /// Caps [`DeviceContext::max_memory_allocation_size`] (e.g. `2G` emulates the 680M).
 pub const MAX_ALLOC_ENV: &str = "MAFIC_MAX_ALLOC";
 /// Caps [`DeviceContext::max_shared_memory`] (e.g. `32K` emulates the 680M).
