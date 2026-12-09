@@ -201,6 +201,10 @@ Prioritize in order when prior phase exit gates hold:
 4. **More MoE / GQA variants**: basic MoE (Qwen3-30B-A3B) is now in Phase 2. Later: shared experts, other routers (DeepSeek, Qwen3.x MoE), and smarter expert caching informed by M13.
 5. **Multi-GPU**: copy-engine staging first; true collectives last.
 6. **Other Vulkan** (Intel Arc is covered at M16): Intel iGPUs, Qualcomm/ARM; autotune DB row per vendor; same SPIR-V variants.
+7. **Int8 tier for GPUs without matrix cores** (added 2026-12-09, after the 680M bring-up). Without tensor cores, prefill and batched decode run f32 FMAs on dequantized weights. That is compute-bound on GPUs with weak FP32 and accelerated int8 dot products. On the 680M (RDNA2), llama.cpp Vulkan, also without matrix cores, gets pp512 236 vs our ~70 and 2.2–4.4× our batched decode at B=8–32 (Qwen3-8B, b12032). This tier serves AMD RX 6000 (RDNA2, very common), NVIDIA GTX 10/16 and older Intel iGPUs. It is not needed for the M16 targets (RDNA4 and Arc have matrix hardware).
+   - **Work:** reuse the int8 GEMV (`quant_q8` + `gemv_dot_*`, today MoE-only and coopmat-only) for dense batched decode and for the non-coopmat path; add an int8 dot-product GEMM for prefill (llama.cpp MMQ-style). Thresholds per device in the autotune profile.
+   - **When:** after the discrete M16 runs. Decide by how much the RX 6000 class matters to the pitch. The 680M is the dev box (same RDNA2 ISA).
+   - **Done when:** on the 680M, Qwen3-8B pp512 and B=8–32 decode are at or above llama.cpp Vulkan on the same chip; batched verify and parity hold.
 
 ---
 
@@ -331,12 +335,13 @@ Copy to issues or `.task.md` as you go.
   - Pipelines check shared memory (SPIR-V reflection with the real spec constants) and subgroup pinning.
   - The GEMV x chunk and the prefill-attention KV tile shrink to fit 32 KiB devices (the 680M).
   - Allocation size is checked. Verified on the 4090 by emulating 32 KiB / 2 GiB limits.
-  - Owed: running it on the 680M, a mid-range AMD RDNA card and an Intel Arc. `MAFIC_PREFER_VENDOR` accepts `intel` / `8086` (added 2026-12-08). The W7900 run moves to R4.
+  - **680M done (2026-12-09):** bring-up passed. Parity is 6/6, batched verify is identical, and the dossier, autotune JSON and 8B band are committed; the 30B suites don't fit its 7.4 GiB. It surfaced five portability bugs, all fixed: AMD's truncating f32→f16, a q6k compiler variance, emulated coopmat (now detected), the TDR from one huge submission (now one submission per layer), and CRLF parity prompts. Speed is behind llama.cpp Vulkan on the same chip (pp512 ~70 vs 236, batched tg 0.23–0.93×): there are no int8 kernels without matrix cores (Phase 5 item 7).
+  - Owed: a mid-range AMD RDNA card and an Intel Arc. `MAFIC_PREFER_VENDOR` accepts `intel` / `8086` (added 2026-12-08). The W7900 run moves to R4.
 - [ ] **Public write-up: our numbers vs CUDA** (added 2026-12-03; write once the M16 numbers are in). One post, linked from the README, for the v1.0 "strangers run your binary without CUDA" signal:
   - **Headline:** the M13 result. Qwen3-30B-A3B under a 16 GB cap vs the best fitting llama.cpp CUDA config per row (prefill 1.66–15×, decode 1.23–5.3×, best decode 4.3×), with charts.
   - **Same binary on other vendors:** M16 rows for the RX 9060 XT 16GB, the Intel Arc and the 680M (8B and 30B-A3B tok/s at each card's real VRAM), next to the 4090.
   - **Method:** matched peak VRAM, how the best llama.cpp config was chosen (`-ncmoe` / ubatch sweep), model hashes, driver versions. Link [profiling/m13-sweep](../profiling/m13-sweep/README.md) and the M15 repro bundle so readers can rerun it.
-  - **Honest gaps:** full-VRAM prefill still behind CUDA, batched decode at B=8–16 at full VRAM, Linux repro status. Same honesty rule as RESULTS.
+  - **Honest gaps:** on GPUs without matrix cores (the 680M) we trail llama.cpp Vulkan until the int8 tier lands (Phase 5 item 7); show its numbers next to ours. Full-VRAM prefill still behind CUDA, batched decode at B=8–16 at full VRAM, Linux repro status. Same honesty rule as RESULTS.
   - **Why it matters:** local AI on affordable cards from any vendor, no CUDA install.
   - Publish where local-AI users read (r/LocalLLaMA, Hacker News). The repo must be public with a license first.
 - [ ] M17 GenAI baselines + napkin models → targets locked per modality

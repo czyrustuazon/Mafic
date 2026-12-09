@@ -15,6 +15,16 @@
   - `Recorder::flush` submits a recording so far and keeps recording. The session flushes after each layer for calls of more than 64 rows (prefill chunks), and on integrated GPUs for any call of more than 1 row. 680M Qwen3-8B: a 2048-row chunk takes ~0.8 s per layer, a B=32 decode step ~0.9 s. On the 4090 this adds ~35 submits per prefill chunk; decode is unchanged. **Check prefill there.**
   - All GPU waits use `u64::MAX`, so a process whose GPU was reset spins forever. A finite timeout that reports `VK_ERROR_DEVICE_LOST` would be better (todo).
 - **680M bring-up passed (2026-12-09).** Smoke, dossier, subgroup reduce and validation pass. Batched verify is identical at B=4 and B=8. Parity is 6/6: prompt 3 gets 63/64 top-1 at 0.54× the floor, in both modes. The 8B band is recorded in `repro/manifest.json`: pp ~70 tok/s, tg 15.0 / 17.1 / 16.5 / 33.7 at B=1/8/16/32. The 30B suites are skipped (7.4 GiB). B=8/16 decode barely scales over B=1, and B=32 doubles; worth a look.
+  - **Compared with llama.cpp Vulkan on the same chip (b12032 official release, `C:\Users\Zepse\Documents\llama-vulkan-b12032\bin` on the mini PC). It wins everywhere.** pp512 236 vs our ~70, tg128 17.1 vs 15.0. `llama-batched-bench -npp 128 -ntg 128 -npl 1,8,16,32 -c 8192`, pp / tg tok/s:
+
+    | B | Mafic | llama.cpp |
+    |---|---|---|
+    | 1 | 69.9 / 15.0 | 105.1 / 16.1 |
+    | 8 | 69.9 / 17.1 | 220.7 / 52.0 |
+    | 16 | 69.3 / 16.5 | 217.8 / 71.4 |
+    | 32 | 69.8 / 33.7 | 186.1 / 121.3 |
+
+    llama.cpp also runs without matrix cores here, but uses int8 dot products ("int dot: 1"). Ours falls back to f32 FMAs on dequantized weights, which is compute-bound on this GPU. Forcing the scalar GEMM from 4 rows (`MAFIC_GEMM_MIN=4`) is worse at B=8 (9.5 vs 16.7 tok/s), so the 24-row threshold is not the issue. Decision (2026-12-09): the 680M stays the AMD correctness box, not a speed target. The int8 tier is PLAN Phase 5 item 7, after the discrete M16 runs. The write-up shows llama.cpp's 680M numbers next to ours.
   - **Parity prompt 3 had been failing on this clone because of line endings.** `core.autocrlf=true` checked out `parity/prompt3.txt` with CRLF, so the model was fed `\r\n` and diverged from llama.cpp, while our GPU and CPU reference still agreed with each other. `.gitattributes` now pins `parity/*.txt` to LF.
 - **680M autotune done:** `profiles/autotune/amd-radeon-tm-graphics-1681.json`, 44 rows from `--kernel all --grid small` (19 min). GEMV gains over the defaults are 1.02–1.47× (q4k expert down 2.13×). Scalar GEMM gains are 1.25–2.11×, and 128×64 tiles win almost everywhere.
 - **Owed on the 4090:**
