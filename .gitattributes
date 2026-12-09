@@ -1,0 +1,3 @@
+# Parity prompts are model input and must be byte-exact: LF on every checkout. With
+# core.autocrlf the model would be fed CRLF and diverge from the llama.cpp reference outputs.
+parity/*.txt text eol=lf
