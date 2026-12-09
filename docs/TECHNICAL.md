@@ -72,7 +72,7 @@ mafic-dossier                                 # device capability report
 
 ## Benchmarks
 
-`repro/run.sh --models <dir>` (Linux) or `repro\run.ps1 --models <dir>` (Windows) builds,
+`repro/run.sh --models <dir>` (Linux) or `.\repro\run.ps1 --models <dir>` (Windows) builds,
 tests, verifies batched correctness and benchmarks against recorded bands. Details, model
 hashes and the RTX 4090 bands are in [repro/README.md](../repro/README.md). The comparison
 against llama.cpp CUDA at a matched 16 GiB VRAM peak is in

@@ -48,7 +48,7 @@ cargo run -p mafic-runtime --bin mafic-smoke
 
 ```sh
 repro/run.sh  --bringup --models <dir with the GGUFs>     # Linux
-repro\run.ps1 --bringup --models <dir with the GGUFs>     # Windows
+.\repro\run.ps1 --bringup --models <dir with the GGUFs>     # Windows
 ```
 
 This runs `cargo build` and `cargo test` (the op tests compare every kernel with the CPU

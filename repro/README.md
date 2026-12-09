@@ -36,7 +36,7 @@ Anything else holding VRAM or compute changes the numbers.
 
 ```sh
 repro/run.sh  --models ./models          # Linux / macOS / Git Bash
-repro\run.ps1 --models .\models          # Windows PowerShell
+.\repro\run.ps1 --models .\models          # Windows PowerShell
 ```
 
 The tool searches `--models` up to four directories deep. Useful options:

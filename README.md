@@ -105,7 +105,7 @@ One command builds, tests, checks correctness and benchmarks on your machine:
 
 ```sh
 repro/run.sh  --models ./models    # Linux
-repro\run.ps1 --models .\models    # Windows
+.\repro\run.ps1 --models .\models    # Windows
 ```
 
 See [repro/README.md](repro/README.md). Testing on a new AMD or Intel card is especially
