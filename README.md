@@ -1,5 +1,7 @@
 # Mafic
 
+[![CI](https://github.com/czyrustuazon/Mafic/actions/workflows/ci.yml/badge.svg)](https://github.com/czyrustuazon/Mafic/actions/workflows/ci.yml)
+
 **A Vulkan LLM runtime: run large language models on any modern GPU, not just NVIDIA's.**
 
 ## Why
@@ -27,17 +29,32 @@ More on the reasoning: [VISION.md](VISION.md).
 
 ## Where it stands
 
-Early, but working. On an RTX 4090 it runs Qwen3 models with correct output (checked against
-llama.cpp), and with the 30B model squeezed into 16 GB it beats llama.cpp on CUDA at the same
-memory use. Testing on AMD and Intel consumer cards is the current focus.
+Early, but working, and correct on two vendors.
+
+- **NVIDIA RTX 4090 (tuned).** Correct output on Qwen3-8B and Qwen3-Coder-30B-A3B (checked
+  token by token against llama.cpp). With the 30B model held to 16 GB of VRAM, it beats the
+  best-fitting llama.cpp CUDA configuration at the same memory use in every batch size
+  measured: prefill 1.7–15× and decode 1.2–5.3× faster
+  ([details](profiling/m13-sweep/README.md)).
+- **AMD Radeon 680M (correct, not yet fast).** The same code and shaders pass every bring-up
+  check on AMD's RDNA2 integrated GPU, including all 6 parity runs against llama.cpp. Speed is
+  not competitive there yet: on this chip llama.cpp's Vulkan backend is about even at
+  single-stream decode (16.1 vs 15.0 tokens/s) but 1.5–3× faster at prefill and 3–4.3× at
+  batched decode, because it uses int8 dot products on
+  GPUs without matrix cores and Mafic does not yet. That path is on the
+  [roadmap](docs/PLAN.md).
+- **Next: discrete AMD Radeon and Intel Arc cards.** Correctness carries over; speed needs
+  each card's own tuning run and the hardware to measure on. If you can test on one, see
+  [docs/testing-amd.md](docs/testing-amd.md).
 
 Today it supports:
 
 - **Models:** Qwen3 (e.g. Qwen3-8B) and Qwen3 mixture-of-experts (e.g. Qwen3-Coder-30B-A3B), as
   `Q4_K_M` GGUF files. More model families come later.
-- **GPUs:** tested on NVIDIA RTX 4090; AMD and Intel are in bring-up. Other cards with a
-  Vulkan 1.3 driver may work but are untested.
-- **Systems:** Windows 11 (main), Linux (builds; less tested).
+- **GPUs:** tested on NVIDIA RTX 4090 and AMD Radeon 680M. Other cards with a Vulkan 1.3 driver
+  and 32-wide subgroups may work but are untested. Older AMD cards that only run 64-wide
+  (GCN: RX 400/500 series, Vega) are out of scope.
+- **Systems:** Windows 11 (main), Linux (builds in CI; less tested on hardware).
 
 ## Setup
 
@@ -111,8 +128,29 @@ repro/run.sh  --models ./models    # Linux
 See [repro/README.md](repro/README.md). Testing on a new AMD or Intel card is especially
 welcome: see [docs/testing-amd.md](docs/testing-amd.md).
 
+## Known issues
+
+- **Slow on GPUs without matrix cores** (e.g. AMD RDNA2, older Intel): batched decode and
+  prefill fall back to f32 math. An int8 dot-product path is planned.
+- **Intermittent test crash on the Radeon 680M:** the `ops` test binary sometimes exits with
+  `STATUS_STACK_BUFFER_OVERRUN` when tests run in parallel. It never happens with
+  `cargo test -- --test-threads=1`, and model runs are not affected. The cause is not yet found.
+- **Integrated GPUs and long prompts:** a very long prefill on a slow iGPU can approach the
+  Windows GPU timeout. Mafic splits work per layer to avoid it, and if the GPU does hang it
+  exits with an error after `MAFIC_GPU_TIMEOUT` seconds (default 120) instead of waiting
+  forever.
+- **Only Qwen3 models in `Q4_K_M`** are supported so far.
+
 ## Learn more
 
 - [How it works (technical overview)](docs/TECHNICAL.md)
 - [Vision](VISION.md)
 - [Roadmap](docs/PLAN.md)
+- [Development log](docs/devlog.md)
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option. Unless you explicitly state otherwise, any
+contribution you intentionally submit for inclusion in this work, as defined in the Apache-2.0
+license, shall be dual-licensed as above, without any additional terms or conditions.

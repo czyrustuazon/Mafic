@@ -73,7 +73,7 @@ fn main() -> Result<()> {
         // Grouping (MoE): each token picks 8 distinct experts, spread unevenly like real
         // routing (a skewed hash).
         let grp = if experts > 0 {
-            let ids: Vec<u32> = (0..m).flat_map(|t| (0..TOP_K).map(move |j| ((t * 31 + j * j * 17 + (t / 7) * 3) % experts))).collect();
+            let ids: Vec<u32> = (0..m).flat_map(|t| (0..TOP_K).map(move |j| (t * 31 + j * j * 17 + (t / 7) * 3) % experts)).collect();
             let idb = upload(&ctx, &sub, bytemuck::cast_slice(&ids))?;
             let g = DeviceBuffer::new(&ctx, moe_group_words(rows, experts) * 4)?;
             rec.begin()?;

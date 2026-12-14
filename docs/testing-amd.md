@@ -1,6 +1,6 @@
 # Testing on AMD (and dual-GPU)
 
-Back: [HANDOFF.md](HANDOFF.md) · [PLAN.md](PLAN.md)
+Back: [devlog.md](devlog.md) · [PLAN.md](PLAN.md)
 
 ## Short answer
 

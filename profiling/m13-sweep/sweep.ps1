@@ -1,7 +1,12 @@
-param([string]$Builds = "cuda,vulkan", [string]$Ncmoe = "9,10,11,12", [string]$Extra = "", [string]$Tag = "base")
+param(
+  [string]$Builds = "cuda,vulkan", [string]$Ncmoe = "9,10,11,12", [string]$Extra = "", [string]$Tag = "base",
+  [Parameter(Mandatory)][string]$Model,       # path to Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf
+  [string]$CudaBin = "",                      # llama-batched-bench.exe from a llama.cpp CUDA build
+  [string]$VulkanBin = ""                     # llama-batched-bench.exe from a llama.cpp Vulkan build (b12032 used here)
+)
 # llama-batched-bench sweep at the 16 GB cap (M13). Logs each run plus peak VRAM over baseline.
-$model = "C:\Users\Zepse\Documents\Blossom\Brains\models\coding\Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"
-$bins = @{ cuda = "C:\Users\Zepse\Documents\Blossom\Brains\runtime\llama-batched-bench.exe"; vulkan = "C:\Users\Zepse\Documents\llama-vulkan-b12032\bin\llama-batched-bench.exe" }
+$model = $Model
+$bins = @{ cuda = $CudaBin; vulkan = $VulkanBin }
 $out = Join-Path $PSScriptRoot "sweep"
 New-Item -ItemType Directory -Force $out | Out-Null
 $base = [int](nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits)

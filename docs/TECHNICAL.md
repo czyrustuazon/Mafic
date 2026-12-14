@@ -81,7 +81,7 @@ against llama.cpp CUDA at a matched 16 GiB VRAM peak is in
 ## Other docs
 
 - [PLAN.md](PLAN.md): milestones and roadmap
-- [HANDOFF.md](HANDOFF.md): current status and per-milestone engineering notes
+- [devlog.md](devlog.md): development log, current status and per-milestone engineering notes
 - [testing-amd.md](testing-amd.md): bringing up a new (AMD/Intel) GPU
 - [profiling.md](profiling.md): profiling workflow
 - [ggml-vulkan-notes.md](ggml-vulkan-notes.md): notes on the ggml Vulkan backend

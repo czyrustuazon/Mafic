@@ -157,7 +157,7 @@ over the idle baseline, is no more than ours (15.91–15.96 GiB). llama.cpp has 
 so its knob is `-ncmoe` (expert layers kept on the CPU). llama.cpp's KV cache is f16 and
 ours is f32 (3 GiB at 64 sequences), so the KV handicap is ours.
 
-Logs: `<build>-ncmoe<N>-<tag>.txt` (llama.cpp CUDA build from Blossom's runtime; Vulkan
+Logs: `<build>-ncmoe<N>-<tag>.txt` (llama.cpp CUDA build b12032, a local build; Vulkan
 official b12032 release, same commit) and `ours16[-b<chunk>].txt` (`mafic-batched
 --vram-budget 16G [--batch N]`). Script: `sweep.ps1`.
 

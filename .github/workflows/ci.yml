@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  VULKAN_SDK_VERSION: 1.4.363.0
+
+jobs:
+  build-and-test:
+    # GitHub runners have no GPU: everything builds, the CPU tests run, and the GPU tests
+    # skip themselves ("skipping: no usable Vulkan device"). GPU correctness is checked by
+    # repro/run.sh --bringup on real hardware.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # The build compiles the GLSL shaders with glslc from the LunarG Vulkan SDK, pinned to
+      # the version used for development (shader hashes key the autotune profiles).
+      - name: Cache glslc
+        id: glslc-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/glslc
+          key: glslc-${{ env.VULKAN_SDK_VERSION }}
+
+      - name: Fetch glslc from the Vulkan SDK
+        if: steps.glslc-cache.outputs.cache-hit != 'true'
+        run: |
+          v=$VULKAN_SDK_VERSION
+          curl -fsSL "https://sdk.lunarg.com/sdk/download/$v/linux/vulkansdk-linux-x86_64-$v.tar.xz" -o sdk.tar.xz
+          mkdir -p ~/glslc
+          tar -xJf sdk.tar.xz -C ~/glslc --strip-components=3 "$v/x86_64/bin/glslc"
+          rm sdk.tar.xz
+
+      - name: Put glslc on PATH
+        run: |
+          ~/glslc/glslc --version
+          echo "$HOME/glslc" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: cargo build --workspace --all-targets --locked
+
+      - name: Test
+        run: cargo test --workspace --locked

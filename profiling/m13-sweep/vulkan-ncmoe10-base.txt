@@ -1,7 +1,7 @@
 ﻿llama-batched-bench.exe : 0.00.350.983 W load: control-looking token: 128247 '</s>' was not control-type; this is 
 probably a bug in the model. its type will be overridden
 At 
-C:\Users\Zepse\AppData\Local\Temp\claude\7c51e0a37de5f4ca\0890c78a-f1b3-42e3-9589-2bf14d075597\scratchpad\sweep.ps1:15 
+sweep.ps1:15 
 char:5
 +     & $bins[$b] @args *> $log
 +     ~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -1,11 +1,13 @@
-# Handoff — next session
+# Development log
+
+Working notes kept between development sessions: current state first, then per-milestone engineering detail, newest on top. It's a lab notebook, not user documentation; for that see the [README](../README.md) and [TECHNICAL.md](TECHNICAL.md).
 
 **Date scaffolded:** 2026-11-20  
 **Milestone status (2026-11-28):** **M0–M9 closed on the 4090** (M2/M3 on both boxes; M4–M8 680M re-runs pending). **Qwen3-8B and Qwen3-Coder-30B-A3B generate coherent text on our own Vulkan runtime.** **M9 parity vs llama.cpp passes on both models.** Speed work done (decode 0.85× llama.cpp Vulkan). **M10 VRAM budget, M11 residency and M12 copy/compute overlap done** (30B under a 16 GB cap: prefill 2984 tok/s). Multi-sequence batched decode done. **M13 per-expert residency done (2026-11-29):** at 16 GB, B=32 decode 512 tok/s (1.45× llama.cpp CUDA's best batched decode at the cap), B=1 142 (CUDA 109), prefill 2650–3028. **llama.cpp sweep + f16 KV / 2048-token chunks done:** at a matched 16 GB peak we beat the best fitting llama.cpp CUDA config in every row (decode 1.11–3.5×, best over B 2.9×; prefill 1.46–9.8×, ≥ 1.5× except B=64). **Async swaps + multi-column LM head done (uncommitted):** prefill at B ≥ 8 settles the expert pools during decode (B=8 3785 → 4479 tok/s, B=64 1.47× CUDA); 16 GB decode 151/291/339/515/788 at B=1–64. **M13 closed (2026-11-29)** after the prefill GEMM rewrite. Against the best fitting llama.cpp CUDA config per row (any ubatch, up to 4096), prefill is 15.0 / 3.14 / 3.02 / 2.01 / 1.66× and decode 1.51 / 1.31 / 1.23 / 5.3 / 5.1× at B=1/8/16/32/64. Best decode over all B is 1215 vs 282 (4.3×). **M14 serve done (2026-12-03):** `mafic-serve`, an OpenAI-compatible server with streaming and continuous batching. **M15 repro bundle done (2026-12-03):** `repro/run.sh` / `.\repro\run.ps1`. It checks model hashes, verifies batched correctness and compares throughput with the recorded 4090 bands. The 30B at 16 GiB reproduces M13 within −5% to +2%. **M16 prep done (2026-12-04), no AMD hardware run yet:** `repro/run.sh --bringup` runs the whole day-1 checklist, and the 32 KiB shared-memory / 2 GiB allocation limits of the 680M are handled (see "M16 prep" below). **Split-K batched decode done (2026-12-04):** at the 16 GiB cap, decode B=8/16 is now 361/541 tok/s, 1.60× / 1.92× llama.cpp CUDA (see "Split-K batched decode" below). **Int8 MoE GEMV done (2026-12-08):** batched-decode MoE from 5 to 47 tokens reads each expert once per tile of 8 slots; 30B decode at the 16 GiB cap B=8/16 404/644 (1.80× / 2.28× llama.cpp CUDA), full VRAM B=16 613 → ~785 (see "Int8 MoE GEMV" below).
 
 ## ▶ Resume here (2026-12-08)
 
-**State.** Everything is committed on `main`, including the project-wide rename to **Mafic** (binaries `mafic-*`, env vars `MAFIC_*`, done by a parallel session on 2026-12-08) and the int8 MoE GEMV. Tests are green (30 test binaries), 30B tensor-core parity passes 3/3, batched verify is in the usual near-tie range. Commits are GPG-signed; signing works non-interactively from Claude's shell, but pushing does not (SSH key refused), so the user pushes. The 4090 repro band predates the int8 GEMV: 30b-16g decode now reads ~1.12–1.19× of it, so re-record it on a quiet session (today's session ran prefill ~9% under the band with either path).
+**State.** Everything is committed on `main`, including the project-wide rename to **Mafic** (binaries `mafic-*`, env vars `MAFIC_*`, 2026-12-08) and the int8 MoE GEMV. Tests are green (30 test binaries), 30B tensor-core parity passes 3/3, batched verify is in the usual near-tie range. The 4090 repro band predates the int8 GEMV: 30b-16g decode now reads ~1.12–1.19× of it, so re-record it on a quiet session (today's session ran prefill ~9% under the band with either path).
 
 **M16 on the 680M, first run (2026-12-08, mini PC session).** `cargo test` failed in `mafic-kernels --test ops`. Fixed (uncommitted):
 - **AMD truncates f32 → f16.** `packHalf2x16` and `f16vec2(...)` round toward zero on the AMD driver (all 12,594 q4k dequant mismatches pointed toward zero); Vulkan leaves this rounding to the implementation. The bias put the tensor-core GEMM ~1% off. New `shaders/f16_round.glsl` (`f16_rne`) rounds to nearest even first, so conversions give the same bits on every vendor. It is applied in `dequant_f16`, `gemm_qcm` A/B staging and the f16 KV writes (`KV_ST` in `kv_type.glsl`).
@@ -15,7 +17,7 @@
   - `Recorder::flush` submits a recording so far and keeps recording. The session flushes after each layer for calls of more than 64 rows (prefill chunks), and on integrated GPUs for any call of more than 1 row. 680M Qwen3-8B: a 2048-row chunk takes ~0.8 s per layer, a B=32 decode step ~0.9 s. On the 4090 this adds ~35 submits per prefill chunk; decode is unchanged. **Check prefill there.**
   - **GPU waits are finite (done 2026-12-09).** After the reset, the AMD driver never signalled the fence and never reported device loss, so the process spun forever. Every fence and timeline wait now goes through `DeviceContext::wait_fence` / `wait_semaphore`. They fail after `MAFIC_GPU_TIMEOUT` seconds (default 120; the longest real wait seen is ~28 s, a 2048-row prefill chunk on the 680M), with an error that names a hang or TDR and the setting. Device loss gets its own message. Checked with `MAFIC_GPU_TIMEOUT=0.05`: a clean error and exit 1.
 - **680M bring-up passed (2026-12-09).** Smoke, dossier, subgroup reduce and validation pass. Batched verify is identical at B=4 and B=8. Parity is 6/6: prompt 3 gets 63/64 top-1 at 0.54× the floor, in both modes. The 8B band is recorded in `repro/manifest.json`: pp ~70 tok/s, tg 15.0 / 17.1 / 16.5 / 33.7 at B=1/8/16/32. The 30B suites are skipped (7.4 GiB). B=8/16 decode barely scales over B=1, and B=32 doubles; worth a look.
-  - **Compared with llama.cpp Vulkan on the same chip (b12032 official release, `C:\Users\Zepse\Documents\llama-vulkan-b12032\bin` on the mini PC). It wins everywhere.** pp512 236 vs our ~70, tg128 17.1 vs 15.0. `llama-batched-bench -npp 128 -ntg 128 -npl 1,8,16,32 -c 8192`, pp / tg tok/s:
+  - **Compared with llama.cpp Vulkan on the same chip (b12032 official release, on the mini PC). It wins everywhere.** pp512 236 vs our ~70, tg128 17.1 vs 15.0. `llama-batched-bench -npp 128 -ntg 128 -npl 1,8,16,32 -c 8192`, pp / tg tok/s:
 
     | B | Mafic | llama.cpp |
     |---|---|---|
@@ -35,14 +37,12 @@
 
 **Today (2026-12-08).**
 - **Done.**
-  - Commit hygiene: history checked, no `Co-Authored-By` or AI attribution in any commit. A `commit-msg` hook in this clone (`.git/hooks`, not versioned) rejects such trailers; the user's Claude settings block them too.
   - `MAFIC_PREFER_VENDOR` accepts `intel` / `8086` (a discrete Arc wins over an Intel iGPU), for the Arc bring-up.
   - Int8 MoE GEMV (block below): 30B decode at the 16 GiB cap B=8/16 357 → 404 / 527 → 644 (1.80× / 2.28× llama.cpp CUDA), full VRAM B=16 613 → ~785, B=32 986 → 1113.
-  - Rename to Mafic (parallel session): binaries, env vars, README; engineering detail moved to `docs/TECHNICAL.md`.
+  - Rename to Mafic: binaries, env vars, README; engineering detail moved to `docs/TECHNICAL.md`.
 - **Blockers.**
-  - **M16 needs hardware this box doesn't have.** The desktop has only the 4090 (i9-14900KF, no iGPU). The mini PC (680M) is not reachable from here: no SSH host configured, and peer Claude sessions all run on the desktop. Either run `.\repro\run.ps1 --bringup --models <dir>` there by hand, or set up SSH / Remote Control so a session can drive it. The RX 9060 XT / Arc B580 are not on hand.
-  - **Full-VRAM 30B runs need the GPU to ourselves.** The Blossom `llama-server` (~17.7 GB) had to be stopped; restart it after benchmarking.
-  - **Parallel sessions share this working tree.** Today a rename session edited the same files mid-run (and renamed the env vars an A/B run relied on). Run one session per tree, or give side sessions a worktree.
+  - **M16 needs hardware this box doesn't have.** The desktop has only the 4090 (i9-14900KF, no iGPU). The 680M is in a separate mini PC: run `.\repro\run.ps1 --bringup --models <dir>` there. The RX 9060 XT / Arc B580 are not on hand.
+  - **Full-VRAM 30B runs need the GPU to ourselves.** Any other process holding VRAM (e.g. a resident `llama-server`, ~17.7 GB) has to be stopped first.
   - **`cargo` is not on the Bash tool's PATH** here (Git Bash from devkitPro). Build from PowerShell, or a Bash build fails silently behind a pipe.
 - **Finding: per-card tuning and portability.** A card does **not** need an autotune file to run. `KernelProfiles::load_for` falls back to built-in defaults when `profiles/autotune/<slug>.json` is missing, and unlisted shapes take the nearest row or the default. The 4090 file (44 rows: gemv_q 18, gemv 14, gemm 12) is worth a median **1.08×** over the defaults (max 2.5×, the MoE router GEMM), so an untuned card loses a few percent, and `mafic-tune` (part of `--bringup`) makes its file in minutes. The bigger portability risk is the **constants fixed in code and chosen on the 4090**:
   - `gemm_qcm` tiles (32 × 128, BK 64) and the split-K target (256 workgroups)
@@ -271,7 +271,7 @@ M8-era snapshot (2026-11-28; current numbers are in the repro bands and RESULTS)
   - 8b: PP 3646/5038/5043/4973, TG 124/225/239/1104.
   - Peak 15.83 GiB at the cap, 28 experts per layer cold.
 - **Checked.** On Windows: the record run, a judge run through `run.ps1` (build + tests + both suites; 8b passed, while 30b failed at the old ±10%: B=1 and B=32 were at 0.88–0.90×), and a 30b-only re-run (0.91–0.95×, passed). Both pass at ±15%. Linux: `cargo check --workspace --all-targets --target x86_64-unknown-linux-gnu` is clean, but **not run on Linux yet** (no distro on this box). **Owed:** run it on the mini PC under Linux, or in WSL with a GPU, and have someone else follow repro/README.
-- **Session drift (unexplained).** Two later sessions on the same day ran the 30B suite at 0.88–0.95× of the recorded band in every row, prefill included, while runs within a session agree to ±2%. The 8B suite ran at 0.98–0.99×. The tolerance is therefore ±15%, not ±10%. The cause is not found: candidates are GPU clocks or power state, or desktop and background GPU load (Firefox, Cursor, the Blossom llama-server process). Worth a look with `nvidia-smi -q -d PERFORMANCE,CLOCK` logged during a run. At 0.91× the B=64 prefill ratio vs llama.cpp would be ~1.5×, right at the M13 target.
+- **Session drift (unexplained).** Two later sessions on the same day ran the 30B suite at 0.88–0.95× of the recorded band in every row, prefill included, while runs within a session agree to ±2%. The 8B suite ran at 0.98–0.99×. The tolerance is therefore ±15%, not ±10%. The cause is not found: candidates are GPU clocks or power state, or desktop and background GPU load (browser, editor, a resident llama-server process). Worth a look with `nvidia-smi -q -d PERFORMANCE,CLOCK` logged during a run. At 0.91× the B=64 prefill ratio vs llama.cpp would be ~1.5×, right at the M13 target.
 - PowerShell 5.1 gotcha: `$ErrorActionPreference = "Stop"` plus output redirection turns cargo's stderr into terminating errors, so run.ps1 checks `$LASTEXITCODE` instead.
 
 **Split-K batched decode (done 2026-12-04).** RESULTS row of 2026-12-04.
@@ -335,13 +335,13 @@ After any shader change: re-tune (`mafic-tune --kernel gemv_q --grid full`; stal
 
 Re-run `parity/run.sh ... PHASE=check` after each change. The llama.cpp outputs are committed under `parity/out/<model>/`, so `PHASE=check` needs no llama-server.
 
-**llama.cpp Vulkan baseline (done 2026-11-28).** The official b12032 Windows Vulkan release (same commit as the local CUDA build) is in `C:\Users\Zepse\Documents\llama-vulkan-b12032\bin\`; it uses NV_coopmat2.
+**llama.cpp Vulkan baseline (done 2026-11-28).** The official b12032 Windows Vulkan release (same commit as the local CUDA build) was used; it uses NV_coopmat2.
 - **Full VRAM:** 30B pp512 5061 / tg128 258 (CUDA 9613 / 252); 8B pp 9383 / tg 159.
 - **Ours vs Vulkan:** 30B decode 219 = 0.85×, prefill 3329 = 0.66×; 8B decode 142 = 0.89×, prefill 2318 = 0.25×. The Phase 2 exit gate (decode within ~2× of llama.cpp Vulkan) is met.
 - **At `-ncmoe 10`** (≈ the 16 GB cap): Vulkan decode B=1/8/16/32 = 50/175/281/100 and pp ≈ 850–920, about half of CUDA, so the M13 bar is lower against Vulkan.
 - Rows are in RESULTS.
 
-Also owed: re-run M4–M8 on the 680M (the 30B won't fit there; use Qwen3-8B). The Blossom `llama-server` was stopped for these runs (restart it if you need it).
+Also owed: re-run M4–M8 on the 680M (the 30B won't fit there; use Qwen3-8B). Other GPU processes were stopped for these runs.
 
 ### M4a summary (2026-11-28)
 
@@ -375,12 +375,12 @@ M2b is done (Dr Light pause over). Everything is in [RESULTS](../profiling/RESUL
 **Still open from M2b:**
 
 1. ~~M4~~ ✓ (see above).
-2. ~~**Owed:** re-run the M2b llama.cpp sweep with a **Vulkan** llama.cpp build~~ (done 2026-11-28, see Resume here) (like-for-like baseline; only the CUDA build exists locally, in `C:\Users\Zepse\Documents\Blossom\Brains\runtime\`). Same commands:
+2. ~~**Owed:** re-run the M2b llama.cpp sweep with a **Vulkan** llama.cpp build~~ (done 2026-11-28, see Resume here) (like-for-like baseline; only a local CUDA build existed at the time). Same commands:
    ```bash
    llama-bench.exe -m <model> -ngl 99 -ncmoe 0,4,7,10,14,48 -p 512 -n 128 -r 2 -o md
    llama-batched-bench.exe -m <model> -ngl 99 -ncmoe 10 -c 16384 -npp 128 -ntg 128 -npl 1,8,16,32
    ```
-3. Before benchmarking on the 4090, check `nvidia-smi`: Blossom's `llama-server.exe` holds ~18 GB of VRAM when running. It was stopped for the 2026-11-28 runs.
+3. Before benchmarking on the 4090, check `nvidia-smi` for other processes holding VRAM. A resident `llama-server.exe` (~18 GB) was stopped for the 2026-11-28 runs.
 
 ### 4090 numbers from 2026-11-27 (also in RESULTS)
 
@@ -516,7 +516,7 @@ Full checklist: [PLAN.md](PLAN.md#milestone-checklist)
 | Desktop | RTX 4090 (discrete, 24 GB) | M2b, perf numbers, M10–M13 wedge |
 | Mini PC (`Ryzen 9 6900HX`) | Radeon 680M iGPU (RDNA2, UMA, wave32/64) | Correctness, subgroup-32 on AMD, kernel dev through M9. **Not** PCIe/VRAM-cap work |
 
-Toolchain on the mini PC (installed 2026-11-27): rustup stable (1.100), VS 2022 Build Tools (C++), Vulkan SDK 1.4.363.0. Git Bash sessions may need `export PATH="/c/Users/Zepse/.cargo/bin:$PATH"` and `VULKAN_SDK` set until a new login picks them up.
+Toolchain on the mini PC (installed 2026-11-27): rustup stable (1.100), VS 2022 Build Tools (C++), Vulkan SDK 1.4.363.0. Git Bash shells may need `~/.cargo/bin` on `PATH` and `VULKAN_SDK` set until a new login picks them up.
 
 ## Environment
 
@@ -554,4 +554,3 @@ Solo standalone runtime: **autotuned Vulkan LLM inference** with **PCIe residenc
 1. ~~Dossier, validated reduce + tests, PCIe probe~~ ✓ (2026-11-27). ~~M2b~~ ✓, ~~M4~~ ✓ (2026-11-28).
 2. ~~M4a~~ ✓. **M4b** profile loader (see [Resume here](#-resume-here-2026-11-28-after-m4a)). Owed: Vulkan llama.cpp re-run.
 
-Note: `git fetch` over SSH failed from this box on 2026-11-27 (access rights), so push from somewhere that has the key.
